@@ -77,6 +77,10 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #include <shared_mutex>
 #include <mutex>
 #include <future>
@@ -775,6 +779,11 @@ struct vk_device_struct {
     uint64_t suballocation_block_size;
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
+    bool external_memory_dmabuf {};
+    bool xdna_repack_enabled {};
+    PFN_vkGetMemoryFdKHR pfn_vkGetMemoryFdKHR = nullptr;
+    vk_pipeline pipeline_mul_mat_vec_q4_xdna2;
+    vk_pipeline pipeline_mul_mat_q4_xdna2;
     bool fp16;
     bool bf16;
     bool pipeline_robustness;
@@ -1191,10 +1200,18 @@ struct vk_buffer_struct {
     void * ptr;
     size_t size = 0;
     vk::DeviceAddress bda_addr {};
+    int dmabuf_fd = -1;
+    bool dmabuf_exportable = false;
 
     vk_device device;
 
     ~vk_buffer_struct() {
+        if (dmabuf_fd >= 0) {
+#ifdef __linux__
+            close(dmabuf_fd);
+#endif
+            dmabuf_fd = -1;
+        }
         if (size == 0) {
             return;
         }
@@ -1497,6 +1514,8 @@ struct ggml_backend_vk_buffer_context {
     vk_device_ref device;
     vk_buffer dev_buffer;
     std::string name;
+    mutable std::mutex q4_xdna2_mutex;
+    std::unordered_set<size_t> q4_xdna2_offsets;
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),
