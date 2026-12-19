@@ -1,0 +1,139 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// RDNA 3.5 Wave32 GEMV decode shader (M == 1) reading Q4Xdna2Tile directly.
+// Each Wave32 (local_size_x = 32) computes one output row; 4 rows per workgroup.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { uint data_a[]; };
+layout(binding = 1) readonly buffer B { float data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint N;        // src0->ne[1] (output rows)
+    uint M;        // src1->ne[1] (tokens = 1)
+    uint K;        // src0->ne[0] (reduction dim)
+    uint kt;       // ceil_div(K, 64)
+    uint stride_b; // src1->nb[1] / 4
+    uint stride_d; // dst->nb[1] / 4
+    uint batch_b;  // src1->nb[2] / 4
+    uint batch_d;  // dst->nb[2] / 4
+} p;
+
+void main() {
+    const uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= p.N) {
+        return;
+    }
+
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tn = row >> 6u;
+    const uint local_n = row & 63u;
+    const uint mb_n = local_n >> 3u;
+    const uint in_n = local_n & 7u;
+    const uint b_base = gl_WorkGroupID.z * p.batch_b;
+
+    float acc = 0.0;
+
+    for (uint tk = lane; tk < p.kt; tk += 32u) {
+        const uint tile_word = (tn * p.kt + tk) * 640u;
+        const vec2 sc = unpackHalf2x16(data_a[tile_word + 512u + local_n]);
+        const vec2 mn = unpackHalf2x16(data_a[tile_word + 576u + local_n]);
+        const uint k_base = tk << 6u;
+
+        if (k_base + 64u <= p.K) {
+            // Fast path: full 64-element K tile
+            float dot0 = 0.0;
+            float sumx0 = 0.0;
+            for (uint mb_k = 0u; mb_k < 4u; ++mb_k) {
+                const uint w = data_a[tile_word + (mb_n * 8u + mb_k) * 8u + in_n];
+                const uint k0 = b_base + k_base + (mb_k << 3u);
+                const float x0 = data_b[k0 + 0u];
+                const float x1 = data_b[k0 + 1u];
+                const float x2 = data_b[k0 + 2u];
+                const float x3 = data_b[k0 + 3u];
+                const float x4 = data_b[k0 + 4u];
+                const float x5 = data_b[k0 + 5u];
+                const float x6 = data_b[k0 + 6u];
+                const float x7 = data_b[k0 + 7u];
+
+                dot0 = fma(float(bitfieldExtract(w,  0, 4)), x0, dot0);
+                dot0 = fma(float(bitfieldExtract(w,  4, 4)), x1, dot0);
+                dot0 = fma(float(bitfieldExtract(w,  8, 4)), x2, dot0);
+                dot0 = fma(float(bitfieldExtract(w, 12, 4)), x3, dot0);
+                dot0 = fma(float(bitfieldExtract(w, 16, 4)), x4, dot0);
+                dot0 = fma(float(bitfieldExtract(w, 20, 4)), x5, dot0);
+                dot0 = fma(float(bitfieldExtract(w, 24, 4)), x6, dot0);
+                dot0 = fma(float(bitfieldExtract(w, 28, 4)), x7, dot0);
+                sumx0 += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+            }
+            acc = fma(dot0, sc.x, fma(sumx0, mn.x, acc));
+
+            float dot1 = 0.0;
+            float sumx1 = 0.0;
+            for (uint mb_k = 4u; mb_k < 8u; ++mb_k) {
+                const uint w = data_a[tile_word + (mb_n * 8u + mb_k) * 8u + in_n];
+                const uint k0 = b_base + k_base + (mb_k << 3u);
+                const float x0 = data_b[k0 + 0u];
+                const float x1 = data_b[k0 + 1u];
+                const float x2 = data_b[k0 + 2u];
+                const float x3 = data_b[k0 + 3u];
+                const float x4 = data_b[k0 + 4u];
+                const float x5 = data_b[k0 + 5u];
+                const float x6 = data_b[k0 + 6u];
+                const float x7 = data_b[k0 + 7u];
+
+                dot1 = fma(float(bitfieldExtract(w,  0, 4)), x0, dot1);
+                dot1 = fma(float(bitfieldExtract(w,  4, 4)), x1, dot1);
+                dot1 = fma(float(bitfieldExtract(w,  8, 4)), x2, dot1);
+                dot1 = fma(float(bitfieldExtract(w, 12, 4)), x3, dot1);
+                dot1 = fma(float(bitfieldExtract(w, 16, 4)), x4, dot1);
+                dot1 = fma(float(bitfieldExtract(w, 20, 4)), x5, dot1);
+                dot1 = fma(float(bitfieldExtract(w, 24, 4)), x6, dot1);
+                dot1 = fma(float(bitfieldExtract(w, 28, 4)), x7, dot1);
+                sumx1 += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+            }
+            acc = fma(dot1, sc.y, fma(sumx1, mn.y, acc));
+        } else {
+            // Tail K tile (when K % 64 != 0, e.g., Q4_0 with K % 64 == 32)
+            float dot0 = 0.0;
+            float sumx0 = 0.0;
+            for (uint mb_k = 0u; mb_k < 4u; ++mb_k) {
+                const uint w = data_a[tile_word + (mb_n * 8u + mb_k) * 8u + in_n];
+                for (uint i = 0u; i < 8u; ++i) {
+                    const uint k_idx = k_base + (mb_k << 3u) + i;
+                    if (k_idx < p.K) {
+                        const float x = data_b[b_base + k_idx];
+                        dot0 = fma(float(bitfieldExtract(w, int(i * 4u), 4)), x, dot0);
+                        sumx0 += x;
+                    }
+                }
+            }
+            acc = fma(dot0, sc.x, fma(sumx0, mn.x, acc));
+
+            if (k_base + 32u < p.K) {
+                float dot1 = 0.0;
+                float sumx1 = 0.0;
+                for (uint mb_k = 4u; mb_k < 8u; ++mb_k) {
+                    const uint w = data_a[tile_word + (mb_n * 8u + mb_k) * 8u + in_n];
+                    for (uint i = 0u; i < 8u; ++i) {
+                        const uint k_idx = k_base + (mb_k << 3u) + i;
+                        if (k_idx < p.K) {
+                            const float x = data_b[b_base + k_idx];
+                            dot1 = fma(float(bitfieldExtract(w, int(i * 4u), 4)), x, dot1);
+                            sumx1 += x;
+                        }
+                    }
+                }
+                acc = fma(dot1, sc.y, fma(sumx1, mn.y, acc));
+            }
+        }
+    }
+
+    const float total = subgroupAdd(acc);
+    if (lane == 0u) {
+        data_d[gl_WorkGroupID.z * p.batch_d + row] = total;
+    }
+}
