@@ -8,6 +8,9 @@
 
 #ifdef GGML_VULKAN_XDNA_SHARED
 #include "q4_xdna2_layout.h"
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
 extern "C" {
 bool xdna_repack_q4_0_to_xdna2(const uint8_t * src, size_t src_len, q4_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, bool release_src_pages);
 bool xdna_repack_q4_k_to_xdna2(const uint8_t * src, size_t src_len, q4_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, bool release_src_pages);
@@ -21550,6 +21553,28 @@ ggml_backend_reg_t ggml_backend_vk_reg() {
     };
     try {
         ggml_vk_instance_init();
+#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+        static std::once_flag xdna_autoload_once;
+        std::call_once(xdna_autoload_once, []() {
+            if (getenv("GGML_XDNA_DISABLE_SHARED") != nullptr || getenv("GGML_BACKEND_PATH") != nullptr) {
+                return;
+            }
+            if (ggml_backend_reg_by_name("XDNA2") != nullptr) {
+                return;
+            }
+            Dl_info info {};
+            if (dladdr((void *) ggml_backend_vk_reg, &info) != 0 && info.dli_fname != nullptr) {
+                std::string path(info.dli_fname);
+                auto slash = path.find_last_of('/');
+                if (slash != std::string::npos) {
+                    std::string xdna_so = path.substr(0, slash + 1) + "libggml-xdna.so";
+                    if (access(xdna_so.c_str(), R_OK) == 0) {
+                        ggml_backend_load(xdna_so.c_str());
+                    }
+                }
+            }
+        });
+#endif
         return &reg;
     } catch (const vk::SystemError& e) {
         VK_LOG_DEBUG("ggml_backend_vk_reg() -> Error: System error: " << e.what());
