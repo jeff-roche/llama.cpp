@@ -1,0 +1,160 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// Small-batch (1 < M < 32) and NaN-watchdog fallback GEMM shader reading Q4Xdna2Tile.
+// Each Wave32 computes 1 output row across up to 4 tokens simultaneously to amortize weight loads.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { uint data_a[]; };
+layout(binding = 1) readonly buffer B { float data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint N;        // src0->ne[1] (output rows)
+    uint M;        // src1->ne[1] (tokens)
+    uint K;        // src0->ne[0] (reduction dim)
+    uint kt;       // ceil_div(K, 64)
+    uint stride_b; // src1->nb[1] / 4
+    uint stride_d; // dst->nb[1] / 4
+    uint batch_b;  // src1->nb[2] / 4
+    uint batch_d;  // dst->nb[2] / 4
+} p;
+
+void main() {
+    const uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    const uint col0 = gl_WorkGroupID.y * 4u;
+    if (row >= p.N || col0 >= p.M) {
+        return;
+    }
+
+    const uint lane = gl_LocalInvocationID.x;
+    const uint tn = row >> 6u;
+    const uint local_n = row & 63u;
+    const uint mb_n = local_n >> 3u;
+    const uint in_n = local_n & 7u;
+    const uint b_batch = gl_WorkGroupID.z * p.batch_b;
+    const uint d_batch = gl_WorkGroupID.z * p.batch_d;
+
+    const uint n_cols = min(4u, p.M - col0);
+    float acc[4];
+    acc[0] = 0.0;
+    acc[1] = 0.0;
+    acc[2] = 0.0;
+    acc[3] = 0.0;
+
+    for (uint tk = lane; tk < p.kt; tk += 32u) {
+        const uint tile_word = (tn * p.kt + tk) * 640u;
+        const vec2 sc = unpackHalf2x16(data_a[tile_word + 512u + local_n]);
+        const vec2 mn = unpackHalf2x16(data_a[tile_word + 576u + local_n]);
+        const uint k_base = tk << 6u;
+
+        // Preload the 8 packed u32 weight words for this row's 64-element tile.
+        uint w_g0[4];
+        uint w_g1[4];
+        for (uint j = 0u; j < 4u; ++j) {
+            w_g0[j] = data_a[tile_word + (mb_n * 8u + j) * 8u + in_n];
+            w_g1[j] = data_a[tile_word + (mb_n * 8u + j + 4u) * 8u + in_n];
+        }
+
+        if (k_base + 64u <= p.K) {
+            for (uint c = 0u; c < n_cols; ++c) {
+                const uint b_row = b_batch + (col0 + c) * p.stride_b + k_base;
+                float dot0 = 0.0;
+                float sumx0 = 0.0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint w = w_g0[j];
+                    const uint k0 = b_row + (j << 3u);
+                    const float x0 = data_b[k0 + 0u];
+                    const float x1 = data_b[k0 + 1u];
+                    const float x2 = data_b[k0 + 2u];
+                    const float x3 = data_b[k0 + 3u];
+                    const float x4 = data_b[k0 + 4u];
+                    const float x5 = data_b[k0 + 5u];
+                    const float x6 = data_b[k0 + 6u];
+                    const float x7 = data_b[k0 + 7u];
+
+                    dot0 = fma(float(bitfieldExtract(w,  0, 4)), x0, dot0);
+                    dot0 = fma(float(bitfieldExtract(w,  4, 4)), x1, dot0);
+                    dot0 = fma(float(bitfieldExtract(w,  8, 4)), x2, dot0);
+                    dot0 = fma(float(bitfieldExtract(w, 12, 4)), x3, dot0);
+                    dot0 = fma(float(bitfieldExtract(w, 16, 4)), x4, dot0);
+                    dot0 = fma(float(bitfieldExtract(w, 20, 4)), x5, dot0);
+                    dot0 = fma(float(bitfieldExtract(w, 24, 4)), x6, dot0);
+                    dot0 = fma(float(bitfieldExtract(w, 28, 4)), x7, dot0);
+                    sumx0 += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+                }
+                acc[c] = fma(dot0, sc.x, fma(sumx0, mn.x, acc[c]));
+
+                float dot1 = 0.0;
+                float sumx1 = 0.0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint w = w_g1[j];
+                    const uint k0 = b_row + 32u + (j << 3u);
+                    const float x0 = data_b[k0 + 0u];
+                    const float x1 = data_b[k0 + 1u];
+                    const float x2 = data_b[k0 + 2u];
+                    const float x3 = data_b[k0 + 3u];
+                    const float x4 = data_b[k0 + 4u];
+                    const float x5 = data_b[k0 + 5u];
+                    const float x6 = data_b[k0 + 6u];
+                    const float x7 = data_b[k0 + 7u];
+
+                    dot1 = fma(float(bitfieldExtract(w,  0, 4)), x0, dot1);
+                    dot1 = fma(float(bitfieldExtract(w,  4, 4)), x1, dot1);
+                    dot1 = fma(float(bitfieldExtract(w,  8, 4)), x2, dot1);
+                    dot1 = fma(float(bitfieldExtract(w, 12, 4)), x3, dot1);
+                    dot1 = fma(float(bitfieldExtract(w, 16, 4)), x4, dot1);
+                    dot1 = fma(float(bitfieldExtract(w, 20, 4)), x5, dot1);
+                    dot1 = fma(float(bitfieldExtract(w, 24, 4)), x6, dot1);
+                    dot1 = fma(float(bitfieldExtract(w, 28, 4)), x7, dot1);
+                    sumx1 += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+                }
+                acc[c] = fma(dot1, sc.y, fma(sumx1, mn.y, acc[c]));
+            }
+        } else {
+            for (uint c = 0u; c < n_cols; ++c) {
+                const uint b_row = b_batch + (col0 + c) * p.stride_b;
+                float dot0 = 0.0;
+                float sumx0 = 0.0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint w = w_g0[j];
+                    for (uint i = 0u; i < 8u; ++i) {
+                        const uint k_idx = k_base + (j << 3u) + i;
+                        if (k_idx < p.K) {
+                            const float x = data_b[b_row + k_idx];
+                            dot0 = fma(float(bitfieldExtract(w, int(i * 4u), 4)), x, dot0);
+                            sumx0 += x;
+                        }
+                    }
+                }
+                acc[c] = fma(dot0, sc.x, fma(sumx0, mn.x, acc[c]));
+
+                if (k_base + 32u < p.K) {
+                    float dot1 = 0.0;
+                    float sumx1 = 0.0;
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const uint w = w_g1[j];
+                        for (uint i = 0u; i < 8u; ++i) {
+                            const uint k_idx = k_base + 32u + (j << 3u) + i;
+                            if (k_idx < p.K) {
+                                const float x = data_b[b_row + k_idx];
+                                dot1 = fma(float(bitfieldExtract(w, int(i * 4u), 4)), x, dot1);
+                                sumx1 += x;
+                            }
+                        }
+                    }
+                    acc[c] = fma(dot1, sc.y, fma(sumx1, mn.y, acc[c]));
+                }
+            }
+        }
+    }
+
+    for (uint c = 0u; c < n_cols; ++c) {
+        const float total = subgroupAdd(acc[c]);
+        if (lane == 0u) {
+            data_d[d_batch + (col0 + c) * p.stride_d + row] = total;
+        }
+    }
+}
