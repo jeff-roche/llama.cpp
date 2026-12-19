@@ -56,6 +56,20 @@ set_target_properties(ggml-vulkan PROPERTIES
 target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
 target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+# Optional XDNA 2 shared dma-buf + Q4_XDNA2 repacker integration
+set(_ggml_xdna_root "${CMAKE_CURRENT_SOURCE_DIR}/../../../../..")
+if (DEFINED GGML_XDNA_ROOT)
+    set(_ggml_xdna_root "${GGML_XDNA_ROOT}")
+endif()
+set(_ggml_xdna_abi_inc "${_ggml_xdna_root}/crates/q4-xdna2-abi/include")
+set(_ggml_xdna_repack_lib "${_ggml_xdna_root}/target/release/libxdna_repack.a")
+if (EXISTS "${_ggml_xdna_abi_inc}/q4_xdna2_layout.h" AND EXISTS "${_ggml_xdna_repack_lib}")
+    message(STATUS "ggml-vulkan: Enabling Vulkan_XDNA_Shared dma-buf + Q4_XDNA2 repacker (${_ggml_xdna_repack_lib})")
+    target_compile_definitions(ggml-vulkan PRIVATE GGML_VULKAN_XDNA_SHARED=1)
+    target_include_directories(ggml-vulkan PRIVATE "${_ggml_xdna_abi_inc}")
+    target_link_libraries(ggml-vulkan PRIVATE "${_ggml_xdna_repack_lib}" dl pthread m)
+endif()
+
 if (GGML_VULKAN_CHECK_RESULTS)
     add_compile_definitions(GGML_VULKAN_CHECK_RESULTS)
     # the result-checking path computes a CPU reference graph via
