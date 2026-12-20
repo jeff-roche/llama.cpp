@@ -1528,7 +1528,7 @@ struct ggml_backend_vk_buffer_context {
     vk_buffer dev_buffer;
     std::string name;
     mutable std::mutex q4_xdna2_mutex;
-    std::unordered_set<size_t> q4_xdna2_offsets;
+    std::unordered_map<size_t, bool> q4_xdna2_offsets; // offset -> flushed at repack
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),
