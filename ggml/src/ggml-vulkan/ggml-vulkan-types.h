@@ -80,6 +80,9 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include <unordered_set>
 #ifdef __linux__
 #include <unistd.h>
+#if defined(GGML_VULKAN_XDNA_SHARED)
+#include <sys/mman.h>
+#endif
 #endif
 #include <shared_mutex>
 #include <mutex>
@@ -306,10 +309,11 @@ struct vk_matmul_pipeline_key {
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
+    bool tiled_q4_k = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, tiled_q4_k)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.tiled_q4_k);
     }
 };
 
@@ -782,8 +786,8 @@ struct vk_device_struct {
     bool external_memory_dmabuf {};
     bool xdna_repack_enabled {};
     PFN_vkGetMemoryFdKHR pfn_vkGetMemoryFdKHR = nullptr;
-    vk_pipeline pipeline_mul_mat_vec_q4_xdna2;
-    vk_pipeline pipeline_mul_mat_q4_xdna2;
+    std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q4_xdna2;
+    std::array<vk_pipeline, 3> pipeline_mul_mat_q4_xdna2;
     bool fp16;
     bool bf16;
     bool pipeline_robustness;
@@ -1202,10 +1206,19 @@ struct vk_buffer_struct {
     vk::DeviceAddress bda_addr {};
     int dmabuf_fd = -1;
     bool dmabuf_exportable = false;
+#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+    void * dmabuf_mapping = nullptr;
+    size_t dmabuf_mapping_size = 0;
+#endif
 
     vk_device device;
 
     ~vk_buffer_struct() {
+#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+        if (dmabuf_mapping) {
+            munmap(dmabuf_mapping, dmabuf_mapping_size);
+        }
+#endif
         if (dmabuf_fd >= 0) {
 #ifdef __linux__
             close(dmabuf_fd);

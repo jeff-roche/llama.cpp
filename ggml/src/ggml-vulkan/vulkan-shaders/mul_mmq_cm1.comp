@@ -37,6 +37,9 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 #if defined(A_TYPE_PACKED32)
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
+#if defined(DATA_A_Q4_K) && !defined(MUL_MAT_ID)
+layout (binding = 0) readonly buffer A_XDNA2 {uint data_a_xdna2[];};
+#endif
 layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 
@@ -88,6 +91,9 @@ layout (constant_id = 9) const uint TK = 16;
 layout (constant_id = 10) const uint WARP = 32;
 layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture (ggml-vulkan.cpp)
 layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
+#if defined(DATA_A_Q4_K) && !defined(MUL_MAT_ID)
+layout (constant_id = 13) const bool Q4_XDNA2_TILED = false;
+#endif
 #define VK_ARCH_AMD_RDNA4 5u
 
 #define BK 32

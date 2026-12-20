@@ -251,8 +251,35 @@ struct block_a_prefetch {
     uint ib;
 };
 
+#ifndef MUL_MAT_ID
+uint xdna2_unpack_nibbles4(uint bits) {
+    bits &= 0xffffu;
+    bits = (bits | (bits << 8u)) & 0x00ff00ffu;
+    return (bits | (bits << 4u)) & 0x0f0f0f0fu;
+}
+
+uint xdna2_tile_word(uint ib, out uint row) {
+    const uint groups_per_row = p.stride_a / BK;
+    const uint weight_row = ib / groups_per_row;
+    row = weight_row % 64u;
+    return ((weight_row / 64u) * (groups_per_row / 2u) + (ib % groups_per_row) / 2u) * 640u;
+}
+#endif
+
 block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
+    blk.ib = ib;
+#ifndef MUL_MAT_ID
+    if (Q4_XDNA2_TILED) {
+        uint row;
+        const uint tile = xdna2_tile_word(ib, row);
+        const uint micro_k = (ib % 2u) * 4u + loadr;
+        const uint qs = data_a_xdna2[tile + ((row / 8u) * 8u + micro_k) * 8u + row % 8u];
+        blk.qs0 = xdna2_unpack_nibbles4(qs);
+        blk.qs1 = xdna2_unpack_nibbles4(qs >> 16u);
+        return blk;
+    }
+#endif
     const uint ib_k = ib / 8;
     const uint sub = ib % 8;
     const uint qs_base = (sub >> 1) * 8;
@@ -266,8 +293,6 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
         blk.qs0 = raw0 & 0x0F0F0F0F;
         blk.qs1 = raw1 & 0x0F0F0F0F;
     }
-    blk.ib = ib;
-
     return blk;
 }
 
@@ -277,6 +302,18 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = blk.qs1;
 
     if (loadr == 0) {
+#ifndef MUL_MAT_ID
+        if (Q4_XDNA2_TILED) {
+            uint row;
+            const uint tile = xdna2_tile_word(blk.ib, row);
+            const vec2 factors = unpackHalf2x16(data_a_xdna2[tile + 512u + row]);
+            const uint coeff = data_a_xdna2[tile + 576u + row] >> ((blk.ib % 2u) * 16u);
+            const float scale = factors.x * float(coeff & 0x3fu);
+            const float min_offset = -(factors.y * float((coeff >> 6u) & 0x3fu));
+            buf_a_dm[ks * BM + buf_ib] = in_bounds ? vec2(scale, min_offset) : vec2(0.0f);
+            return;
+        }
+#endif
         const uint ib_k = blk.ib / 8;
         const uint sub = blk.ib % 8;
         const uint j = sub & 3u;

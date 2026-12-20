@@ -5,6 +5,11 @@
 #include <mutex>
 #include <shared_mutex>
 
+#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#endif
+
 static void * portable_aligned_malloc(size_t align, size_t size) {
 #ifdef _WIN32
     return _aligned_malloc(size, align);
@@ -50,8 +55,57 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
     return indices;
 }
 
+#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+static void ggml_vk_allocate_xdna_backing(vk_device & device, vk_buffer & buf, vk::MemoryRequirements requirements,
+        const vk::PhysicalDeviceMemoryProperties & properties, vk::MemoryDedicatedAllocateInfo & dedicated) {
+    using alloc_fn = int (*)(uint64_t);
+    const auto alloc = reinterpret_cast<alloc_fn>(ggml_vk_xdna_proc("ggml_xdna_allocate_shared"));
+    const int fd = alloc ? alloc(requirements.size) : -1;
+    if (fd < 0) {
+        return;
+    }
+    // The render-node mapping of imported shmem can fault on RADV. Map the
+    // original pages for CPU access; Vulkan still accesses them via its BO.
+    void * mapping = mmap(nullptr, requirements.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mapping == MAP_FAILED) {
+        close(fd);
+        return;
+    }
+
+    try {
+        const auto handle_type = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+        requirements.memoryTypeBits &= device->device.getMemoryFdPropertiesKHR(handle_type, fd).memoryTypeBits;
+        const auto indices = ggml_vk_find_memory_properties(&properties, &requirements,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        for (uint32_t index : indices) {
+            // Import transfers ownership of the duplicate to Vulkan.
+            const int imported_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            if (imported_fd < 0) {
+                break;
+            }
+            vk::ImportMemoryFdInfoKHR import_info{handle_type, imported_fd, &dedicated};
+            try {
+                buf->device_memory = device->device.allocateMemory({requirements.size, index, &import_info});
+                buf->memory_property_flags = properties.memoryTypes[index].propertyFlags;
+                buf->dmabuf_fd = fd;
+                buf->dmabuf_exportable = true;
+                buf->dmabuf_mapping = mapping;
+                buf->dmabuf_mapping_size = requirements.size;
+                return;
+            } catch (const vk::SystemError &) {
+                close(imported_fd);
+            }
+        }
+    } catch (const vk::SystemError &) {
+        // This Vulkan device cannot import the page-backed dma-buf.
+    }
+    munmap(mapping, requirements.size);
+    close(fd);
+}
+#endif
+
 static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
-                                       void *import_ptr = nullptr, bool export_dmabuf = false) {
+                                       void *import_ptr = nullptr, bool export_dmabuf = false, bool xdna_backing = true) {
     VK_LOG_DEBUG("ggml_vk_create_buffer(" << device->name << ", " << size << ", " << to_string(req_flags_list.begin()[0]) << ", " << to_string(req_flags_list.begin()[req_flags_list.size()-1]) << ")");
     if (size > device->max_buffer_size) {
         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
@@ -157,7 +211,17 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         } catch (const vk::SystemError& e) {
         }
     } else {
+#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+        if (xdna_backing && use_dmabuf && getenv("GGML_XDNA_KERNEL_DIR") != nullptr && device->uma) {
+            ggml_vk_allocate_xdna_backing(device, buf, mem_req, mem_props, dedicated_dmabuf_info);
+        }
+#else
+        UNUSED(xdna_backing);
+#endif
         for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
+            if (buf->device_memory) {
+                break;
+            }
             const auto & req_flags = *it;
 
             const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
@@ -202,6 +266,10 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
 
     if (import_ptr) {
         buf->ptr = import_ptr;
+#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+    } else if (buf->dmabuf_mapping) {
+        buf->ptr = buf->dmabuf_mapping;
+#endif
     } else {
         if (buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
             buf->ptr = device->device.mapMemory(buf->device_memory, 0, VK_WHOLE_SIZE);
@@ -230,19 +298,19 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
     }
 }
 
-vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, bool xdna_backing) {
     vk_buffer buf;
     const bool want_dmabuf = device->external_memory_dmabuf;
     try {
         if (device->prefer_host_memory) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                       vk::MemoryPropertyFlagBits::eDeviceLocal}, nullptr, want_dmabuf);
+                                                       vk::MemoryPropertyFlagBits::eDeviceLocal}, nullptr, want_dmabuf, xdna_backing);
         } else if (device->uma) {
             // On UMA, prefer host-visible memory so direct tensor borrowing works.
             // If unavailable, fall back to device-local memory.
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent}, nullptr, want_dmabuf);
+                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent}, nullptr, want_dmabuf, xdna_backing);
         } else if (!device->rebar || device->disable_host_visible_vidmem) {
             if (device->allow_sysmem_fallback) {
                 buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
