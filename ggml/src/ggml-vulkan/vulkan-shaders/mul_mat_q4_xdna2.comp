@@ -8,19 +8,10 @@
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer A { uint data_a[]; };
-layout(binding = 1) readonly buffer B { float data_b[]; };
+layout(binding = 1) readonly buffer B { uint data_b[]; };
 layout(binding = 2) writeonly buffer D { float data_d[]; };
 
-layout(push_constant) uniform PushConstants {
-    uint N;        // src0->ne[1] (output rows)
-    uint M;        // src1->ne[1] (tokens)
-    uint K;        // src0->ne[0] (reduction dim)
-    uint kt;       // ceil_div(K, 64)
-    uint stride_b; // src1->nb[1] / 4
-    uint stride_d; // dst->nb[1] / 4
-    uint batch_b;  // src1->nb[2] / 4
-    uint batch_d;  // dst->nb[2] / 4
-} p;
+#include "q4_xdna2_params.glsl"
 
 void main() {
     const uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
@@ -34,8 +25,8 @@ void main() {
     const uint local_n = row & 63u;
     const uint mb_n = local_n >> 3u;
     const uint in_n = local_n & 7u;
-    const uint b_batch = gl_WorkGroupID.z * p.batch_b;
-    const uint d_batch = gl_WorkGroupID.z * p.batch_d;
+    const uint b_batch = q4_xdna2_batch_offset(p.stride_b2, p.stride_b3);
+    const uint d_batch = q4_xdna2_batch_offset(p.stride_d2, p.stride_d3);
 
     const uint n_cols = min(4u, p.M - col0);
     float acc[4];
@@ -46,8 +37,8 @@ void main() {
 
     for (uint tk = lane; tk < p.kt; tk += 32u) {
         const uint tile_word = (tn * p.kt + tk) * 640u;
-        const vec2 sc = unpackHalf2x16(data_a[tile_word + 512u + local_n]);
-        const vec2 mn = unpackHalf2x16(data_a[tile_word + 576u + local_n]);
+        vec2 sc, mn;
+        q4_xdna2_group_params(tile_word, local_n, sc, mn);
         const uint k_base = tk << 6u;
 
         // Preload the 8 packed u32 weight words for this row's 64-element tile.
@@ -60,20 +51,20 @@ void main() {
 
         if (k_base + 64u <= p.K) {
             for (uint c = 0u; c < n_cols; ++c) {
-                const uint b_row = b_batch + (col0 + c) * p.stride_b + k_base;
+                const uint b_row = b_batch + (col0 + c) * p.stride_b;
                 float dot0 = 0.0;
                 float sumx0 = 0.0;
                 for (uint j = 0u; j < 4u; ++j) {
                     const uint w = w_g0[j];
-                    const uint k0 = b_row + (j << 3u);
-                    const float x0 = data_b[k0 + 0u];
-                    const float x1 = data_b[k0 + 1u];
-                    const float x2 = data_b[k0 + 2u];
-                    const float x3 = data_b[k0 + 3u];
-                    const float x4 = data_b[k0 + 4u];
-                    const float x5 = data_b[k0 + 5u];
-                    const float x6 = data_b[k0 + 6u];
-                    const float x7 = data_b[k0 + 7u];
+                    const uint k0 = k_base + (j << 3u);
+                    const float x0 = q4_xdna2_load_activation(b_row, k0 + 0u);
+                    const float x1 = q4_xdna2_load_activation(b_row, k0 + 1u);
+                    const float x2 = q4_xdna2_load_activation(b_row, k0 + 2u);
+                    const float x3 = q4_xdna2_load_activation(b_row, k0 + 3u);
+                    const float x4 = q4_xdna2_load_activation(b_row, k0 + 4u);
+                    const float x5 = q4_xdna2_load_activation(b_row, k0 + 5u);
+                    const float x6 = q4_xdna2_load_activation(b_row, k0 + 6u);
+                    const float x7 = q4_xdna2_load_activation(b_row, k0 + 7u);
 
                     dot0 = fma(float(bitfieldExtract(w,  0, 4)), x0, dot0);
                     dot0 = fma(float(bitfieldExtract(w,  4, 4)), x1, dot0);
@@ -91,15 +82,15 @@ void main() {
                 float sumx1 = 0.0;
                 for (uint j = 0u; j < 4u; ++j) {
                     const uint w = w_g1[j];
-                    const uint k0 = b_row + 32u + (j << 3u);
-                    const float x0 = data_b[k0 + 0u];
-                    const float x1 = data_b[k0 + 1u];
-                    const float x2 = data_b[k0 + 2u];
-                    const float x3 = data_b[k0 + 3u];
-                    const float x4 = data_b[k0 + 4u];
-                    const float x5 = data_b[k0 + 5u];
-                    const float x6 = data_b[k0 + 6u];
-                    const float x7 = data_b[k0 + 7u];
+                    const uint k0 = k_base + 32u + (j << 3u);
+                    const float x0 = q4_xdna2_load_activation(b_row, k0 + 0u);
+                    const float x1 = q4_xdna2_load_activation(b_row, k0 + 1u);
+                    const float x2 = q4_xdna2_load_activation(b_row, k0 + 2u);
+                    const float x3 = q4_xdna2_load_activation(b_row, k0 + 3u);
+                    const float x4 = q4_xdna2_load_activation(b_row, k0 + 4u);
+                    const float x5 = q4_xdna2_load_activation(b_row, k0 + 5u);
+                    const float x6 = q4_xdna2_load_activation(b_row, k0 + 6u);
+                    const float x7 = q4_xdna2_load_activation(b_row, k0 + 7u);
 
                     dot1 = fma(float(bitfieldExtract(w,  0, 4)), x0, dot1);
                     dot1 = fma(float(bitfieldExtract(w,  4, 4)), x1, dot1);
@@ -123,7 +114,7 @@ void main() {
                     for (uint i = 0u; i < 8u; ++i) {
                         const uint k_idx = k_base + (j << 3u) + i;
                         if (k_idx < p.K) {
-                            const float x = data_b[b_row + k_idx];
+                            const float x = q4_xdna2_load_activation(b_row, k_idx);
                             dot0 = fma(float(bitfieldExtract(w, int(i * 4u), 4)), x, dot0);
                             sumx0 += x;
                         }
@@ -139,7 +130,7 @@ void main() {
                         for (uint i = 0u; i < 8u; ++i) {
                             const uint k_idx = k_base + 32u + (j << 3u) + i;
                             if (k_idx < p.K) {
-                                const float x = data_b[b_row + k_idx];
+                                const float x = q4_xdna2_load_activation(b_row, k_idx);
                                 dot1 = fma(float(bitfieldExtract(w, int(i * 4u), 4)), x, dot1);
                                 sumx1 += x;
                             }
