@@ -14,15 +14,13 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
 #endif
 extern "C" {
 bool xdna_repack_shared_q4_to_xdna2(const uint8_t * src, size_t src_len, q4_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, bool is_q4_k, bool * flushed);
+bool xdna_repack_shared_to_bfp16(const uint8_t * src, size_t src_len, bfp16_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, uint32_t type, bool * flushed);
 bool xdna_unpack_xdna2_to_q4_0(const q4_xdna2_tile_t * src, size_t src_tiles, uint8_t * dst, size_t dst_len, size_t n, size_t k);
 bool xdna_unpack_xdna2_to_q4_k(const q4_xdna2_tile_t * src, size_t src_tiles, uint8_t * dst, size_t dst_len, size_t n, size_t k);
 }
 
-static bool ggml_vk_is_q4_xdna2_eligible(const vk_device & device, const ggml_tensor * tensor) {
+static bool ggml_vk_xdna_dense_weight(const vk_device & device, const ggml_tensor * tensor) {
     if (!device || !device->xdna_repack_enabled || !tensor) {
-        return false;
-    }
-    if (tensor->type != GGML_TYPE_Q4_0 && tensor->type != GGML_TYPE_Q4_K) {
         return false;
     }
     if (tensor->view_src != nullptr || tensor->ne[2] != 1 || tensor->ne[3] != 1) {
@@ -33,12 +31,6 @@ static bool ggml_vk_is_q4_xdna2_eligible(const vk_device & device, const ggml_te
     if (k <= 0 || n <= 0) {
         return false;
     }
-    if (tensor->type == GGML_TYPE_Q4_0 && (k % 32) != 0) {
-        return false;
-    }
-    if (tensor->type == GGML_TYPE_Q4_K && (k % 256) != 0) {
-        return false;
-    }
     if (tensor->name[0] != '\0') {
         if (strstr(tensor->name, "token_embd") != nullptr ||
             strcmp(tensor->name, "output.weight") == 0 ||
@@ -47,6 +39,12 @@ static bool ggml_vk_is_q4_xdna2_eligible(const vk_device & device, const ggml_te
         }
     }
     return true;
+}
+
+static bool ggml_vk_is_q4_xdna2_eligible(const vk_device & device, const ggml_tensor * tensor) {
+    return ggml_vk_xdna_dense_weight(device, tensor) &&
+        ((tensor->type == GGML_TYPE_Q4_0 && tensor->ne[0] % 32 == 0) ||
+         (tensor->type == GGML_TYPE_Q4_K && tensor->ne[0] % 256 == 0));
 }
 
 #ifdef __linux__
@@ -85,6 +83,51 @@ static size_t ggml_vk_q4_xdna2_alloc_size(const ggml_tensor * tensor) {
     return nt * kt * Q4_XDNA2_TILE_BYTES;
 }
 
+static size_t ggml_vk_bfp16_xdna2_alloc_size(const ggml_tensor * tensor) {
+    return (tensor->ne[0] / Q4_XDNA2_TILE_K) * (tensor->ne[1] / Q4_XDNA2_TILE_N) * BFP16_XDNA2_TILE_BYTES;
+}
+
+static bool ggml_vk_should_repack_bfp16_xdna2(const vk_device & device, const ggml_tensor * tensor) {
+#ifdef __linux__
+    if (!ggml_vk_xdna_dense_weight(device, tensor) || !ggml_is_contiguous(tensor) ||
+        tensor->ne[0] % Q4_XDNA2_TILE_K != 0 || tensor->ne[1] % 512 != 0 ||
+        ggml_vk_bfp16_xdna2_alloc_size(tensor) > device->properties.limits.maxStorageBufferRange) {
+        return false;
+    }
+    static_assert(GGML_TYPE_Q4_1 == 3 && GGML_TYPE_Q8_0 == 8 && GGML_TYPE_Q5_K == 13 && GGML_TYPE_Q6_K == 14,
+                  "BFP16 repacker source GGML type IDs changed");
+    const char * quant = nullptr;
+    switch (tensor->type) {
+        case GGML_TYPE_Q8_0: quant = "q8_0"; break;
+        case GGML_TYPE_Q6_K: quant = "q6_k"; break;
+        case GGML_TYPE_Q5_K: quant = "q5_k"; break;
+        case GGML_TYPE_Q4_1: quant = "q4_1"; break;
+        default: return false;
+    }
+    const char * env = getenv("GGML_XDNA_BFP16_QUANTS");
+    if (!env) {
+        return false;
+    }
+    std::string_view list(env);
+    for (;;) {
+        const size_t comma = list.find(',');
+        if (list.substr(0, comma) == quant) {
+            const auto supports = reinterpret_cast<ggml_vk_xdna_supports_shape_fn>(
+                ggml_vk_xdna_proc("ggml_xdna_prefill_supports_bfp16_weight_shape"));
+            return supports && supports(tensor->ne[0], tensor->ne[1]);
+        }
+        if (comma == std::string_view::npos) {
+            return false;
+        }
+        list.remove_prefix(comma + 1);
+    }
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(tensor);
+    return false;
+#endif
+}
+
 static bool ggml_vk_tensor_is_repacked_q4_xdna2(const ggml_tensor * tensor, bool require_flushed = false) {
     if (!tensor || tensor->view_src != nullptr ||
         (tensor->type != GGML_TYPE_Q4_0 && tensor->type != GGML_TYPE_Q4_K)) {
@@ -101,7 +144,46 @@ static bool ggml_vk_tensor_is_repacked_q4_xdna2(const ggml_tensor * tensor, bool
     return entry != buf_ctx->q4_xdna2_offsets.end() && (!require_flushed || entry->second);
 }
 
-static bool ggml_vk_try_repack_q4_xdna2(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+static bool ggml_vk_tensor_is_repacked_bfp16_xdna2(const ggml_tensor * tensor, bool require_flushed = false) {
+    if (!tensor || tensor->view_src || !tensor->buffer || !ggml_backend_buffer_is_vk(tensor->buffer)) {
+        return false;
+    }
+    auto * buf_ctx = (ggml_backend_vk_buffer_context *) tensor->buffer->context;
+    if (buf_ctx->xdna_weight_kind != vk_xdna_weight_kind::native) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(buf_ctx->q4_xdna2_mutex);
+    const auto entry = buf_ctx->bfp16_xdna2_offsets.find(vk_tensor_offset(tensor) + tensor->view_offs);
+    return entry != buf_ctx->bfp16_xdna2_offsets.end() && (!require_flushed || entry->second);
+}
+
+static bool ggml_vk_tensor_uses_bfp16_xdna2(const ggml_tensor * tensor) {
+    return ggml_vk_tensor_is_repacked_bfp16_xdna2(tensor && tensor->view_src ? tensor->view_src : tensor);
+}
+
+static bool ggml_vk_bfp16_xdna2_supports_op(const ggml_tensor * op) {
+    if (ggml_op_is_empty(op->op)) {
+        return true;
+    }
+    if (ggml_vk_tensor_uses_bfp16_xdna2(op)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        const auto * src = op->src[i];
+        if (ggml_vk_tensor_uses_bfp16_xdna2(src)) {
+            if (i != 0 || op->op != GGML_OP_MUL_MAT || src->view_src || op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            const auto type = op->src[1]->type;
+            if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool ggml_vk_try_repack_xdna2(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     if (offset != 0 || size != ggml_nbytes(tensor)) {
         return false;
     }
@@ -111,7 +193,9 @@ static bool ggml_vk_try_repack_q4_xdna2(ggml_backend_buffer_t buffer, ggml_tenso
         return false;
     }
     vk_device dev = buf_ctx->device.lock();
-    if (!ggml_vk_should_repack_q4_xdna2(dev, tensor)) {
+    const bool bfp16 = buf_ctx->xdna_weight_kind == vk_xdna_weight_kind::native &&
+        ggml_vk_should_repack_bfp16_xdna2(dev, tensor);
+    if (!bfp16 && !ggml_vk_should_repack_q4_xdna2(dev, tensor)) {
         return false;
     }
 
@@ -120,7 +204,7 @@ static bool ggml_vk_try_repack_q4_xdna2(ggml_backend_buffer_t buffer, ggml_tenso
     const size_t nt = (n + Q4_XDNA2_TILE_N - 1) / Q4_XDNA2_TILE_N;
     const size_t kt = (k + Q4_XDNA2_TILE_K - 1) / Q4_XDNA2_TILE_K;
     const size_t dst_tiles = nt * kt;
-    const size_t dst_bytes = dst_tiles * Q4_XDNA2_TILE_BYTES;
+    const size_t dst_bytes = dst_tiles * (bfp16 ? BFP16_XDNA2_TILE_BYTES : Q4_XDNA2_TILE_BYTES);
     const size_t tensor_offs = vk_tensor_offset(tensor) + tensor->view_offs;
     if (tensor_offs + dst_bytes > buf->size) {
         return false;
@@ -131,14 +215,58 @@ static bool ggml_vk_try_repack_q4_xdna2(ggml_backend_buffer_t buffer, ggml_tenso
         return false;
     }
     // Write directly to the shared slab and release the source GGUF pages.
-    auto * dst_ptr = reinterpret_cast<q4_xdna2_tile_t *>(dst_data);
     bool flushed = false;
-    const bool ok = xdna_repack_shared_q4_to_xdna2(static_cast<const uint8_t *>(data), size, dst_ptr, dst_tiles, n, k, tensor->type == GGML_TYPE_Q4_K, &flushed);
+    const auto * src = static_cast<const uint8_t *>(data);
+    const bool ok = bfp16 ?
+        xdna_repack_shared_to_bfp16(src, size, reinterpret_cast<bfp16_xdna2_tile_t *>(dst_data), dst_tiles, n, k, tensor->type, &flushed) :
+        xdna_repack_shared_q4_to_xdna2(src, size, reinterpret_cast<q4_xdna2_tile_t *>(dst_data), dst_tiles, n, k, tensor->type == GGML_TYPE_Q4_K, &flushed);
     if (ok) {
         std::lock_guard<std::mutex> lock(buf_ctx->q4_xdna2_mutex);
-        buf_ctx->q4_xdna2_offsets.insert_or_assign(tensor_offs, flushed);
+        auto & packed = bfp16 ? buf_ctx->bfp16_xdna2_offsets : buf_ctx->q4_xdna2_offsets;
+        packed.insert_or_assign(tensor_offs, flushed);
     }
     return ok;
+}
+
+static void ggml_vk_read_bfp16_xdna2(const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    offset += tensor->view_offs;
+    if (tensor->view_src) {
+        tensor = tensor->view_src;
+    }
+    GGML_ASSERT(offset <= ggml_nbytes(tensor) && size <= ggml_nbytes(tensor) - offset);
+    const auto * buf_ctx = static_cast<const ggml_backend_vk_buffer_context *>(tensor->buffer->context);
+    const auto * ptr = static_cast<const uint8_t *>(buf_ctx->dev_buffer->ptr) + vk_tensor_offset(tensor);
+    const auto * tiles = reinterpret_cast<const bfp16_xdna2_tile_t *>(ptr);
+    const auto * traits = ggml_get_type_traits(tensor->type);
+    const size_t block_size = traits->type_size;
+    const size_t block_values = traits->blck_size;
+    const size_t blocks_per_row = tensor->ne[0] / block_values;
+    const size_t tiles_k = tensor->ne[0] / Q4_XDNA2_TILE_K;
+    // Re-encode only the blocks intersecting the requested byte range.
+    std::array<float, 256> values;
+    alignas(32) std::array<uint8_t, 256> packed;
+    auto * dst = static_cast<uint8_t *>(data);
+    while (size != 0) {
+        const size_t block = offset / block_size;
+        const size_t n = block / blocks_per_row;
+        const size_t row = n % Q4_XDNA2_TILE_N;
+        const size_t k_base = block % blocks_per_row * block_values;
+        for (size_t i = 0; i < block_values; i += 8) {
+            const size_t k = k_base + i;
+            const auto & tile = tiles[n / Q4_XDNA2_TILE_N * tiles_k + k / Q4_XDNA2_TILE_K];
+            const auto & group = tile.blocks[(row / 16 * 8 + (k % Q4_XDNA2_TILE_K) / 8) * 16 + row % 16];
+            for (size_t j = 0; j < 8; ++j) {
+                values[i + j] = std::ldexp(float(group.mantissas[j]), int(group.exponent) - 133);
+            }
+        }
+        traits->from_float_ref(values.data(), packed.data(), block_values);
+        const size_t start = offset % block_size;
+        const size_t bytes = std::min(size, block_size - start);
+        memcpy(dst, packed.data() + start, bytes);
+        offset += bytes;
+        dst += bytes;
+        size -= bytes;
+    }
 }
 #endif
 
@@ -5154,6 +5282,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 mul_mat_vec_q4_xdna2_f32_f32_len, mul_mat_vec_q4_xdna2_f32_f32_data,
                 "main", 3, 13 * sizeof(uint32_t), {1, 1, 1}, {input_type}, 1, false, true, force_wave32);
             ggml_vk_create_pipeline(
+                device, device->pipeline_mul_mat_vec_bfp16_xdna2[input_type], "mul_mat_vec_bfp16_xdna2",
+                mul_mat_vec_bfp16_xdna2_f32_f32_len, mul_mat_vec_bfp16_xdna2_f32_f32_data,
+                "main", 3, 13 * sizeof(uint32_t), {1, 1, 1}, {input_type}, 1, false, true, force_wave32);
+            ggml_vk_create_pipeline(
                 device, device->pipeline_mul_mat_q4_xdna2[input_type], "mul_mat_q4_xdna2",
                 mul_mat_q4_xdna2_f32_f32_len, mul_mat_q4_xdna2_f32_f32_data,
                 "main", 3, 13 * sizeof(uint32_t), {1, 1, 1}, {input_type}, 1, false, true, force_wave32);
@@ -10133,8 +10265,8 @@ struct vk_q4_xdna2_push_constants {
     uint32_t q4_k;
 };
 
-static void ggml_vk_mul_mat_q4_xdna2(ggml_backend_vk_context * ctx, vk_context & subctx,
-                                     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static void ggml_vk_mul_mat_xdna2(ggml_backend_vk_context * ctx, vk_context & subctx,
+                                 const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool bfp16) {
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16);
     const uint32_t input_type = src1->type == GGML_TYPE_F32 ? 0 : (src1->type == GGML_TYPE_F16 ? 1 : 2);
@@ -10148,7 +10280,7 @@ static void ggml_vk_mul_mat_q4_xdna2(ggml_backend_vk_context * ctx, vk_context &
     const vk_subbuffer a_buf = {
         ((ggml_backend_vk_buffer_context *) src0->buffer->context)->dev_buffer,
         vk_tensor_offset(src0) + src0->view_offs,
-        ggml_vk_q4_xdna2_alloc_size(src0)
+        bfp16 ? ggml_vk_bfp16_xdna2_alloc_size(src0) : ggml_vk_q4_xdna2_alloc_size(src0)
     };
     const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, src1, true);
     const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
@@ -10169,11 +10301,12 @@ static void ggml_vk_mul_mat_q4_xdna2(ggml_backend_vk_context * ctx, vk_context &
         src0->type == GGML_TYPE_Q4_K ? 1u : 0u,
     };
 
-    if (M == 1u) {
-        vk_pipeline pipeline = ctx->device->pipeline_mul_mat_vec_q4_xdna2[input_type];
+    if (bfp16 || M == 1u) {
+        vk_pipeline pipeline = bfp16 ? ctx->device->pipeline_mul_mat_vec_bfp16_xdna2[input_type] :
+                                      ctx->device->pipeline_mul_mat_vec_q4_xdna2[input_type];
         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-            { a_buf, b_buf, d_buf }, pc, { CEIL_DIV(N, 32u), 1u, batches });
+            { a_buf, b_buf, d_buf }, pc, { CEIL_DIV(N, 32u), M, batches });
     } else {
         const uint32_t groups_y = CEIL_DIV(M, 4u);
         vk_pipeline pipeline = ctx->device->pipeline_mul_mat_q4_xdna2[input_type];
@@ -10193,7 +10326,8 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     bool folded = false;
 
 #ifdef GGML_VULKAN_XDNA_SHARED
-    if (ggml_vk_tensor_is_repacked_q4_xdna2(src0)) {
+    const bool bfp16 = ggml_vk_tensor_is_repacked_bfp16_xdna2(src0);
+    if (bfp16 || ggml_vk_tensor_is_repacked_q4_xdna2(src0)) {
         const vk_matmul_pipeline_key tiled_q4_k{GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false, false, GGML_TYPE_F32, true};
         const auto & limits = ctx->device->properties.limits;
         const uint64_t b_elements = ggml_nelements(src1);
@@ -10207,7 +10341,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
             // Use the stock Q8_1 accumulation order with a tiled weight loader.
             ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false, &tiled->second);
         } else {
-            ggml_vk_mul_mat_q4_xdna2(ctx, subctx, src0, src1, dst);
+            ggml_vk_mul_mat_xdna2(ctx, subctx, src0, src1, dst, bfp16);
         }
         if (dst->src[2] != nullptr) {
             ggml_vk_mul_mat_scale(ctx, subctx, dst);
@@ -17633,6 +17767,9 @@ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_ten
         return;
     }
 
+#ifdef GGML_VULKAN_XDNA_SHARED
+    GGML_ASSERT(!ggml_vk_tensor_uses_bfp16_xdna2(tensor));
+#endif
     uint32_t val32 = (uint32_t)value * 0x01010101;
     ggml_vk_buffer_memset(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, val32, size);
 }
@@ -17647,9 +17784,10 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
     }
 
 #ifdef GGML_VULKAN_XDNA_SHARED
-    if (ggml_vk_try_repack_q4_xdna2(buffer, tensor, data, offset, size)) {
+    if (ggml_vk_try_repack_xdna2(buffer, tensor, data, offset, size)) {
         return;
     }
+    GGML_ASSERT(!ggml_vk_tensor_uses_bfp16_xdna2(tensor));
 #endif
 
     ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
@@ -17666,6 +17804,12 @@ void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_ten
         return;
     }
 
+#ifdef GGML_VULKAN_XDNA_SHARED
+    if (n_copies == 1 && ggml_vk_try_repack_xdna2(buffer, tensor, data, offset, size)) {
+        return;
+    }
+    GGML_ASSERT(!ggml_vk_tensor_uses_bfp16_xdna2(tensor));
+#endif
     ggml_vk_buffer_write_2d(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, stride_data, stride_tensor, size, n_copies);
 }
 
@@ -17680,6 +17824,10 @@ void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_
     vk_buffer buf = buf_ctx->dev_buffer;
 
 #ifdef GGML_VULKAN_XDNA_SHARED
+    if (ggml_vk_tensor_uses_bfp16_xdna2(tensor)) {
+        ggml_vk_read_bfp16_xdna2(tensor, data, offset, size);
+        return;
+    }
     if (offset == 0 && size == ggml_nbytes(tensor) && ggml_vk_tensor_is_repacked_q4_xdna2(tensor)) {
         const size_t k = (size_t) tensor->ne[0];
         const size_t n = (size_t) tensor->ne[1];
@@ -17716,6 +17864,14 @@ void ggml_backend_vk_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const gg
 
     vk_buffer buf = buf_ctx->dev_buffer;
 
+#ifdef GGML_VULKAN_XDNA_SHARED
+    if (ggml_vk_tensor_uses_bfp16_xdna2(tensor)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_vk_read_bfp16_xdna2(tensor, static_cast<uint8_t *>(data) + i * stride_data, offset + i * stride_tensor, size);
+        }
+        return;
+    }
+#endif
     ggml_vk_buffer_read_2d(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, stride_tensor, stride_data, size, n_copies);
 }
 
@@ -17723,6 +17879,11 @@ bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_
     if (ggml_nbytes(src) == 0) {
         return true;
     }
+#ifdef GGML_VULKAN_XDNA_SHARED
+    if (ggml_vk_tensor_uses_bfp16_xdna2(src) || ggml_vk_tensor_uses_bfp16_xdna2(dst)) {
+        return false;
+    }
+#endif
 
     if (ggml_backend_buffer_is_vk(src->buffer)) {
         ggml_backend_vk_buffer_context * src_buf_ctx = (ggml_backend_vk_buffer_context *)src->buffer->context;
@@ -17754,9 +17915,10 @@ void ggml_backend_vk_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tens
 #ifdef GGML_VULKAN_XDNA_SHARED
         ggml_backend_buffer_t tbuf = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
         if (tbuf && ggml_backend_buffer_is_vk(tbuf) &&
-            ggml_vk_try_repack_q4_xdna2(tbuf, tensors[i], data[i], offsets[i], sizes[i])) {
+            ggml_vk_try_repack_xdna2(tbuf, tensors[i], data[i], offsets[i], sizes[i])) {
             continue;
         }
+        GGML_ASSERT(!ggml_vk_tensor_uses_bfp16_xdna2(tensors[i]));
 #endif
         regions.push_back({ ggml_vk_tensor_dev_buffer(tensors[i]), vk_tensor_offset(tensors[i]) + tensors[i]->view_offs + offsets[i], const_cast<void *>(data[i]), sizes[i] });
     }
@@ -17770,11 +17932,20 @@ void ggml_backend_vk_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tens
 void ggml_backend_vk_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const ggml_tensor * const * tensors, void * const * data,
                                          const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     VK_LOG_DEBUG("ggml_backend_vk_buffer_get_tensor_n(" << buffer << ", " << n_tensors << ")");
-    std::vector<vk_buffer_region> regions(n_tensors);
+    std::vector<vk_buffer_region> regions;
+    regions.reserve(n_tensors);
     for (size_t i = 0; i < n_tensors; i++) {
-        regions[i] = { ggml_vk_tensor_dev_buffer(tensors[i]), vk_tensor_offset(tensors[i]) + tensors[i]->view_offs + offsets[i], data[i], sizes[i] };
+#ifdef GGML_VULKAN_XDNA_SHARED
+        if (ggml_vk_tensor_uses_bfp16_xdna2(tensors[i])) {
+            ggml_vk_read_bfp16_xdna2(tensors[i], data[i], offsets[i], sizes[i]);
+            continue;
+        }
+#endif
+        regions.push_back({ ggml_vk_tensor_dev_buffer(tensors[i]), vk_tensor_offset(tensors[i]) + tensors[i]->view_offs + offsets[i], data[i], sizes[i] });
     }
-    ggml_vk_buffer_read_n(regions.data(), n_tensors);
+    if (!regions.empty()) {
+        ggml_vk_buffer_read_n(regions.data(), regions.size());
+    }
 
     UNUSED(buffer);
 }
@@ -17782,6 +17953,11 @@ void ggml_backend_vk_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const ggm
 bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggml_tensor * const * srcs, ggml_tensor * const * dsts, size_t n_tensors) {
     VK_LOG_DEBUG("ggml_backend_vk_buffer_cpy_tensor_n(" << buffer << ", " << n_tensors << ")");
     for (size_t i = 0; i < n_tensors; i++) {
+#ifdef GGML_VULKAN_XDNA_SHARED
+        if (ggml_vk_tensor_uses_bfp16_xdna2(srcs[i]) || ggml_vk_tensor_uses_bfp16_xdna2(dsts[i])) {
+            return false;
+        }
+#endif
         if (!ggml_backend_buffer_is_vk(srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer)) {
             return false;
         }
@@ -17800,6 +17976,11 @@ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggm
 
 void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+
+#ifdef GGML_VULKAN_XDNA_SHARED
+    std::lock_guard<std::mutex> lock(ctx->q4_xdna2_mutex);
+    ctx->bfp16_xdna2_offsets.clear();
+#endif
 
     // set all bytes of a u32 to the same 1 byte value
     uint32_t val32 = (uint32_t)value * 0x01010101;
@@ -17901,8 +18082,8 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
             return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
         }
         has_q4_weights |= tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q4_0;
-        const bool repack = supports_shape && ggml_vk_is_q4_xdna2_eligible(ctx->device, tensor) &&
-            supports_shape(tensor->ne[0], tensor->ne[1]);
+        const bool repack = (supports_shape && ggml_vk_is_q4_xdna2_eligible(ctx->device, tensor) &&
+            supports_shape(tensor->ne[0], tensor->ne[1])) || ggml_vk_should_repack_bfp16_xdna2(ctx->device, tensor);
         const bool rms_weight = supports_rms && ggml_vk_xdna_attn_norm_weight(tensor) && supports_rms(tensor->ne[0]);
         auto & group = (rms_weight || repack) ? shared : local;
         group.push_back(tensor);
@@ -17962,6 +18143,9 @@ size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buf
     if (ggml_vk_should_repack_q4_xdna2(ctx->device, tensor)) {
         return std::max<size_t>(ggml_nbytes(tensor), ggml_vk_q4_xdna2_alloc_size(tensor));
     }
+    if (ggml_vk_should_repack_bfp16_xdna2(ctx->device, tensor)) {
+        return ggml_vk_bfp16_xdna2_alloc_size(tensor);
+    }
 #endif
     return ggml_nbytes(tensor);
 
@@ -18008,6 +18192,9 @@ bool ggml_vk_export_dmabuf(const void * ggml_buffer, xdna_vk_slab_export_t * out
     out->syncobj_handle = 0;
     std::lock_guard<std::mutex> lock(buf_ctx->q4_xdna2_mutex);
     out->flags = buf_ctx->q4_xdna2_offsets.empty() ? 0u : XDNA_VK_FLAG_Q4_XDNA2;
+    if (!buf_ctx->bfp16_xdna2_offsets.empty()) {
+        out->flags |= XDNA_VK_FLAG_BFP16_XDNA2;
+    }
 #if defined(__linux__)
     if (dev_buf->dmabuf_mapping) {
         out->byte_size = dev_buf->dmabuf_mapping_size;
@@ -18023,16 +18210,24 @@ bool ggml_vk_export_tensor_dmabuf(const void * ggml_tensor_ptr, xdna_vk_slab_exp
         return false;
     }
     const auto * tensor = (const ggml_tensor *) ggml_tensor_ptr;
+    if (tensor->view_src && ggml_vk_tensor_uses_bfp16_xdna2(tensor)) {
+        return false;
+    }
     ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
     if (!ggml_vk_export_dmabuf(buffer, out)) {
         return false;
     }
     out->byte_offset = vk_tensor_offset(tensor) + tensor->view_offs;
     const bool is_q4x = ggml_vk_tensor_is_repacked_q4_xdna2(tensor);
+    const bool is_bfp16 = ggml_vk_tensor_is_repacked_bfp16_xdna2(tensor);
     out->byte_size = is_q4x ? ggml_vk_q4_xdna2_alloc_size(tensor) : ggml_nbytes(tensor);
-    out->flags &= ~XDNA_VK_FLAG_Q4_XDNA2;
+    out->flags &= ~(XDNA_VK_FLAG_Q4_XDNA2 | XDNA_VK_FLAG_BFP16_XDNA2);
     if (is_q4x) {
         out->flags |= XDNA_VK_FLAG_Q4_XDNA2;
+    }
+    if (is_bfp16) {
+        out->byte_size = ggml_vk_bfp16_xdna2_alloc_size(tensor);
+        out->flags |= XDNA_VK_FLAG_BFP16_XDNA2;
     }
     return true;
 }
@@ -18044,7 +18239,8 @@ bool ggml_vk_tensor_is_q4_xdna2(const void * ggml_tensor_ptr) {
 
 extern "C" {
 static bool ggml_vk_weight_flushed_at_repack(const void * ggml_tensor_ptr) {
-    return ggml_vk_tensor_is_repacked_q4_xdna2(static_cast<const ggml_tensor *>(ggml_tensor_ptr), true);
+    const auto * tensor = static_cast<const ggml_tensor *>(ggml_tensor_ptr);
+    return ggml_vk_tensor_is_repacked_q4_xdna2(tensor, true) || ggml_vk_tensor_is_repacked_bfp16_xdna2(tensor, true);
 }
 }
 #endif
@@ -18158,6 +18354,15 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     }
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+#ifdef GGML_VULKAN_XDNA_SHARED
+    if (buf_ctx->xdna_weight_kind == vk_xdna_weight_kind::native &&
+        ggml_vk_should_repack_bfp16_xdna2(ctx->device, tensor)) {
+        ggml_vk_synchronize(ctx);
+        ggml_backend_vk_buffer_set_tensor_2d(tensor->buffer, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
+    GGML_ASSERT(!ggml_vk_tensor_uses_bfp16_xdna2(tensor));
+#endif
 
     vk_context cpy_ctx;
 
@@ -18221,6 +18426,13 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
     }
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+#ifdef GGML_VULKAN_XDNA_SHARED
+    if (ggml_vk_tensor_uses_bfp16_xdna2(tensor)) {
+        ggml_vk_synchronize(ctx);
+        ggml_backend_vk_buffer_get_tensor_2d(tensor->buffer, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
+#endif
 
     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
 
@@ -18274,6 +18486,11 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
     if (ggml_nbytes(src) == 0) {
         return true;
     }
+#ifdef GGML_VULKAN_XDNA_SHARED
+    if (ggml_vk_tensor_uses_bfp16_xdna2(src) || ggml_vk_tensor_uses_bfp16_xdna2(dst)) {
+        return false;
+    }
+#endif
 
     if (dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend_dst)) {
         return false;
@@ -19650,7 +19867,8 @@ static ggml_status ggml_backend_vk_graph_compute_gpu(ggml_backend_t backend, ggm
 #ifdef GGML_VULKAN_XDNA_SHARED
         // The tiled shaders write only the matmul output, so later ops must run separately.
         const ggml_tensor * node = cgraph->nodes[i];
-        if (node->op == GGML_OP_MUL_MAT && ggml_vk_tensor_is_repacked_q4_xdna2(node->src[0])) {
+        if (node->op == GGML_OP_MUL_MAT && (ggml_vk_tensor_is_repacked_q4_xdna2(node->src[0]) ||
+                                           ggml_vk_tensor_is_repacked_bfp16_xdna2(node->src[0]))) {
             allow_fusion = false;
         }
 #endif
@@ -20744,6 +20962,17 @@ void * ggml_vk_xdna_proc(const char * name) {
 #endif
 
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+#ifdef GGML_VULKAN_XDNA_SHARED
+    const auto * vk_ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    if (vk_ctx->device->xdna_native_weight_buffers && getenv("GGML_XDNA_BFP16_QUANTS")) {
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            const auto * node = graph->nodes[i];
+            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_vk_bfp16_xdna2_supports_op(node)) {
+                return GGML_STATUS_FAILED;
+            }
+        }
+    }
+#endif
 #if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
     if (getenv("GGML_XDNA_KERNEL_DIR") && !ggml_vk_xdna_bypass_moe(graph->nodes, graph->n_nodes)) {
         using supports_fn = bool (*)(const void *);
@@ -20773,7 +21002,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto eligible = [&](const ggml_tensor * node) {
                 return (node->flags & GGML_TENSOR_FLAG_COMPUTE) && node->op == GGML_OP_MUL_MAT &&
                     node->ne[1] >= Q4_XDNA2_TILE_M &&
-                    ggml_vk_tensor_is_repacked_q4_xdna2(node->src[0]) && supports(node);
+                    (ggml_vk_tensor_is_repacked_q4_xdna2(node->src[0]) ||
+                     ggml_vk_tensor_is_repacked_bfp16_xdna2(node->src[0])) && supports(node);
             };
             for (int i = 0; i < graph->n_nodes; ++i) {
                 ggml_tensor * node = graph->nodes[i];
@@ -21100,6 +21330,12 @@ static ggml_backend_t ggml_backend_vk_device_init(ggml_backend_dev_t dev, const 
 static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
     const vk_device& device = ggml_vk_get_device(ctx->device);
+
+#ifdef GGML_VULKAN_XDNA_SHARED
+    if (device->xdna_native_weight_buffers && getenv("GGML_XDNA_BFP16_QUANTS") && !ggml_vk_bfp16_xdna2_supports_op(op)) {
+        return false;
+    }
+#endif
 
     const bool uses_bda = (op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D) &&
                           device->shader_int64 && device->buffer_device_address;
