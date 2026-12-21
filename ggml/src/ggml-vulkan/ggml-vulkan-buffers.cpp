@@ -212,7 +212,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         }
     } else {
 #if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
-        if (xdna_backing && use_dmabuf && getenv("GGML_XDNA_KERNEL_DIR") != nullptr && device->uma) {
+        if (xdna_backing && use_dmabuf && device->uma) {
             ggml_vk_allocate_xdna_backing(device, buf, mem_req, mem_props, dedicated_dmabuf_info);
         }
 #else

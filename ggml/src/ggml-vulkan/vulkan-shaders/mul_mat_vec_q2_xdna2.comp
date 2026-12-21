@@ -1,0 +1,42 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer A { uint data_a[]; };
+layout(binding = 1) readonly buffer B { uint data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+
+#include "q4_xdna2_params.glsl"
+
+void main() {
+    const uint n = gl_GlobalInvocationID.x;
+    if (n >= p.N) {
+        return;
+    }
+    const uint token = gl_WorkGroupID.y;
+    const uint b_base = q4_xdna2_batch_offset(p.stride_b2, p.stride_b3) + token * p.stride_b;
+    const uint d_base = q4_xdna2_batch_offset(p.stride_d2, p.stride_d3) + token * p.stride_d;
+    const uint row = n & 63u;
+    const uint start = (n >> 6u) * p.kt * 384u;
+    vec4 accumulator = vec4(0.0);
+    for (uint tk = 0u; tk < p.kt; ++tk) {
+        const uint tile = start + tk * 384u;
+        const vec2 factors = unpackHalf2x16(data_a[tile + 320u + row]);
+        [[unroll]] for (uint group = 0u; group < 4u; ++group) {
+            const uint index = group * 64u + row;
+            uint quants = data_a[tile + index];
+            const uint coeff = (data_a[tile + 256u + (index >> 2u)] >> ((row & 3u) * 8u)) & 255u;
+            const float scale = factors.x * float(coeff & 15u);
+            const float min_value = factors.y * float(coeff >> 4u);
+            [[unroll]] for (uint slot = 0u; slot < 4u; ++slot, quants >>= 8u) {
+                const uint k = 64u * tk + 16u * group + 4u * slot;
+                const vec4 a = vec4(q4_xdna2_load_activation(b_base, k), q4_xdna2_load_activation(b_base, k + 1u),
+                                    q4_xdna2_load_activation(b_base, k + 2u), q4_xdna2_load_activation(b_base, k + 3u));
+                const vec4 q = vec4((uvec4(quants) >> uvec4(0u, 2u, 4u, 6u)) & 3u);
+                accumulator = fma(q * scale - min_value, a, accumulator);
+            }
+        }
+    }
+    data_d[d_base + n] = dot(accumulator, vec4(1.0));
+}
