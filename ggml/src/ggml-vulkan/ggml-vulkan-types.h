@@ -848,6 +848,8 @@ struct vk_device_struct {
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
     bool external_memory_dmabuf {};
+    std::atomic<size_t> xdna_moe_weight_buffers {};
+    std::atomic<size_t> xdna_native_weight_buffers {};
     bool xdna_repack_enabled {};
     PFN_vkGetMemoryFdKHR pfn_vkGetMemoryFdKHR = nullptr;
     std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q4_xdna2;
@@ -1675,10 +1677,13 @@ struct ggml_backend_vk_context {
     int32_t query_idx {};
 };
 
+enum class vk_xdna_weight_kind { none, native, moe };
+
 struct ggml_backend_vk_buffer_context {
     vk_device_ref device;
     vk_buffer dev_buffer;
     std::string name;
+    vk_xdna_weight_kind xdna_weight_kind = vk_xdna_weight_kind::none;
     mutable std::mutex q4_xdna2_mutex;
     std::unordered_map<size_t, bool> q4_xdna2_offsets; // offset -> flushed at repack
 

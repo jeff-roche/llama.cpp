@@ -298,9 +298,9 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
     }
 }
 
-vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, bool xdna_backing) {
+vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, bool xdna_backing, bool export_dmabuf) {
     vk_buffer buf;
-    const bool want_dmabuf = device->external_memory_dmabuf;
+    const bool want_dmabuf = export_dmabuf && device->external_memory_dmabuf;
     try {
         if (device->prefer_host_memory) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,

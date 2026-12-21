@@ -52,6 +52,12 @@ static bool ggml_vk_is_q4_xdna2_eligible(const vk_device & device, const ggml_te
 #ifdef __linux__
 using ggml_vk_xdna_supports_shape_fn = bool (*)(size_t, size_t);
 
+static bool ggml_vk_xdna_bypass_moe(ggml_tensor * const * tensors, size_t count) {
+    using bypass_fn = bool (*)(const ggml_tensor * const *, size_t);
+    const auto bypass = reinterpret_cast<bypass_fn>(ggml_vk_xdna_proc("ggml_xdna_bypass_moe"));
+    return bypass && bypass(tensors, count);
+}
+
 static ggml_vk_xdna_supports_shape_fn ggml_vk_xdna_shape_policy() {
     const auto policy = ggml_vk_xdna_proc("ggml_xdna_prefill_supports_weight_shape");
     return reinterpret_cast<ggml_vk_xdna_supports_shape_fn>(policy ? policy : ggml_vk_xdna_proc("ggml_xdna_prefill_supports_shape"));
@@ -100,6 +106,10 @@ static bool ggml_vk_try_repack_q4_xdna2(ggml_backend_buffer_t buffer, ggml_tenso
         return false;
     }
     auto * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    vk_buffer buf = buf_ctx->dev_buffer;
+    if (!buf->dmabuf_exportable || !buf->ptr) {
+        return false;
+    }
     vk_device dev = buf_ctx->device.lock();
     if (!ggml_vk_should_repack_q4_xdna2(dev, tensor)) {
         return false;
@@ -112,9 +122,7 @@ static bool ggml_vk_try_repack_q4_xdna2(ggml_backend_buffer_t buffer, ggml_tenso
     const size_t dst_tiles = nt * kt;
     const size_t dst_bytes = dst_tiles * Q4_XDNA2_TILE_BYTES;
     const size_t tensor_offs = vk_tensor_offset(tensor) + tensor->view_offs;
-    vk_buffer buf = buf_ctx->dev_buffer;
-
-    if (!buf->dmabuf_exportable || !buf->ptr || tensor_offs + dst_bytes > buf->size) {
+    if (tensor_offs + dst_bytes > buf->size) {
         return false;
     }
 
@@ -17590,6 +17598,13 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
             release(ctx->dev_buffer->dmabuf_fd, ctx->dev_buffer->dmabuf_mapping_size);
         }
     }
+    if (auto device = ctx->device.lock()) {
+        if (ctx->xdna_weight_kind == vk_xdna_weight_kind::moe) {
+            --device->xdna_moe_weight_buffers;
+        } else if (ctx->xdna_weight_kind == vk_xdna_weight_kind::native) {
+            --device->xdna_native_weight_buffers;
+        }
+    }
 #endif
     ggml_vk_destroy_buffer(ctx->dev_buffer);
     delete ctx;
@@ -17797,23 +17812,43 @@ const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t buft) {
     return ctx->name.c_str();
 }
 
-static ggml_backend_buffer_t ggml_vk_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size, bool xdna_backing) {
+static ggml_backend_buffer_t ggml_vk_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size, bool xdna_backing,
+        bool export_dmabuf = true, vk_xdna_weight_kind weight_kind = vk_xdna_weight_kind::none) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
 
     vk_buffer dev_buffer = nullptr;
     try {
-        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size, xdna_backing);
+        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size, xdna_backing, export_dmabuf);
     } catch (const vk::SystemError& e) {
         return nullptr;
     }
 
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
 
-    return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+    auto * buffer = ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+    bufctx->xdna_weight_kind = weight_kind;
+    if (weight_kind == vk_xdna_weight_kind::moe) {
+        ++ctx->device->xdna_moe_weight_buffers;
+    } else if (weight_kind == vk_xdna_weight_kind::native) {
+        ++ctx->device->xdna_native_weight_buffers;
+    }
+#else
+    UNUSED(weight_kind);
+#endif
+    return buffer;
 }
 
 ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+    auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
+    // KV and graph arenas have no model metadata. Keep their original allocation path
+    // if a native model also uses this device.
+    if (ctx->device->xdna_moe_weight_buffers && !ctx->device->xdna_native_weight_buffers) {
+        return ggml_vk_alloc_buffer(buft, size, false, false);
+    }
+#endif
     return ggml_vk_alloc_buffer(buft, size, true);
 }
 
@@ -17834,13 +17869,24 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
     planner.iface.alloc_buffer_n = nullptr;
     planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
         auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(type->context);
-        return ggml_vk_alloc_buffer(&ctx->device->buffer_type, bytes, true);
+        return ggml_backend_vk_buffer_type_alloc_buffer(&ctx->device->buffer_type, bytes);
     };
 
-    using supports_width_fn = bool (*)(size_t);
     if (!getenv("GGML_XDNA_KERNEL_DIR")) {
         return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
     }
+    if (ggml_vk_xdna_bypass_moe(tensors, count)) {
+        if (getenv("GGML_XDNA_TRACE")) {
+            GGML_LOG_INFO("ggml_vulkan: XDNA MoE bypass for %d tensors\n", count);
+        }
+        planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
+            auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(type->context);
+            return ggml_vk_alloc_buffer(&ctx->device->buffer_type, bytes, false, false, vk_xdna_weight_kind::moe);
+        };
+        return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
+    }
+
+    using supports_width_fn = bool (*)(size_t);
     const auto supports_shape = ggml_vk_xdna_shape_policy();
     const auto supports_rms = reinterpret_cast<supports_width_fn>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_rms_width"));
 
@@ -17861,7 +17907,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
         auto & group = (rms_weight || repack) ? shared : local;
         group.push_back(tensor);
     }
-    if ((!has_q4_weights && shared.empty()) || local.empty()) {
+    if (!has_q4_weights && shared.empty()) {
         return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
     }
 
@@ -17869,7 +17915,14 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
     // supplies tensor alignment, size limits and Vulkan backend ownership.
     ggml_backend_buffer_t buffers[2] = {};
     if (!shared.empty()) {
+        planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
+            auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(type->context);
+            return ggml_vk_alloc_buffer(&ctx->device->buffer_type, bytes, true, true, vk_xdna_weight_kind::native);
+        };
         buffers[0] = ggml_backend_buft_alloc_buffer_n(&planner, shared.data(), static_cast<int>(shared.size()));
+        if (buffers[0] && local.empty()) {
+            return buffers[0];
+        }
     }
     if (buffers[0] || shared.empty()) {
         planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
@@ -20134,11 +20187,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
 #if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
     using supports_width_fn = bool (*)(size_t);
     using supports_shape_fn = bool (*)(size_t, size_t);
-    const auto supports_rms = getenv("GGML_XDNA_KERNEL_DIR") ?
+    const bool xdna_enabled = getenv("GGML_XDNA_KERNEL_DIR") && !ggml_vk_xdna_bypass_moe(graph->nodes, graph->n_nodes);
+    const auto supports_rms = xdna_enabled ?
         reinterpret_cast<supports_width_fn>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_rms_width")) : nullptr;
     const auto supports_shape = supports_rms ?
         reinterpret_cast<supports_shape_fn>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_shape")) : nullptr;
-    const auto supports_swiglu = getenv("GGML_XDNA_KERNEL_DIR") ?
+    const auto supports_swiglu = xdna_enabled ?
         reinterpret_cast<bool (*)()>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_swiglu")) : nullptr;
     const bool swiglu_enabled = supports_swiglu && supports_swiglu();
     auto const &xdna_projection = [&](const ggml_tensor * node) {
@@ -20691,7 +20745,7 @@ void * ggml_vk_xdna_proc(const char * name) {
 
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
 #if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
-    if (getenv("GGML_XDNA_KERNEL_DIR") != nullptr) {
+    if (getenv("GGML_XDNA_KERNEL_DIR") && !ggml_vk_xdna_bypass_moe(graph->nodes, graph->n_nodes)) {
         using supports_fn = bool (*)(const void *);
         using prefill_fn = int (*)(const void *);
         using prefill_group_fn = int (*)(const ggml_tensor * const *, size_t);
