@@ -2,79 +2,160 @@
 
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
-// RDNA 3.5 Wave32 GEMV decode shader (M == 1) reading Q4Xdna2Tile directly.
-// A wave reads adjacent output rows of the same tile.
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// RDNA 3.5 contiguous 64-row super-tile GEMV decode shader (M == 1) reading Q4Xdna2Tile.
+// Each workgroup (4 Wave32s = 128 threads) owns one full 64-row super-tile (tn = WorkGroupID.x):
+//   - gl_LocalInvocationID.y = 0..3 selects two 8-row strips (mb_n = wy*2 and wy*2+1)
+//   - gl_LocalInvocationID.x = lk*8 + in_n (4 K-lanes x 8 N-lanes -> 128 B coalesced loads)
+// All 4 waves on the same CU sweep the entire 2,048 B qweights + 256 B mins contiguously
+// with zero cross-WG L2 thrashing and zero LDS/barrier overhead.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer A { uint data_a[]; };
 layout(binding = 1) readonly buffer B { uint data_b[]; };
+layout(binding = 1) readonly buffer Bv4 { vec4 data_b_v4[]; };
 layout(binding = 2) writeonly buffer D { float data_d[]; };
 
 #include "q4_xdna2_params.glsl"
 
-vec4 load_activation4(uint row, uint k) {
-    return vec4(q4_xdna2_load_activation(row, k), q4_xdna2_load_activation(row, k + 1u),
-                q4_xdna2_load_activation(row, k + 2u), q4_xdna2_load_activation(row, k + 3u));
+void load_act8(uint b_row, uint k, bool fast_v4, out vec4 lo, out vec4 hi) {
+    if (fast_v4) {
+        const uint idx = (b_row + k) >> 2u;
+        lo = data_b_v4[idx];
+        hi = data_b_v4[idx + 1u];
+    } else {
+        lo = vec4(q4_xdna2_load_activation(b_row, k + 0u), q4_xdna2_load_activation(b_row, k + 1u),
+                  q4_xdna2_load_activation(b_row, k + 2u), q4_xdna2_load_activation(b_row, k + 3u));
+        hi = vec4(q4_xdna2_load_activation(b_row, k + 4u), q4_xdna2_load_activation(b_row, k + 5u),
+                  q4_xdna2_load_activation(b_row, k + 6u), q4_xdna2_load_activation(b_row, k + 7u));
+    }
 }
 
-float dot_group(uint tile_row, uint b_row, uint k_base, float scale, float min_offset) {
-    vec4 products = vec4(0.0);
-    vec4 activations = vec4(0.0);
+void load_act8_checked(uint b_row, uint k, out vec4 lo, out vec4 hi) {
+    lo = vec4(k + 0u < p.K ? q4_xdna2_load_activation(b_row, k + 0u) : 0.0,
+              k + 1u < p.K ? q4_xdna2_load_activation(b_row, k + 1u) : 0.0,
+              k + 2u < p.K ? q4_xdna2_load_activation(b_row, k + 2u) : 0.0,
+              k + 3u < p.K ? q4_xdna2_load_activation(b_row, k + 3u) : 0.0);
+    hi = vec4(k + 4u < p.K ? q4_xdna2_load_activation(b_row, k + 4u) : 0.0,
+              k + 5u < p.K ? q4_xdna2_load_activation(b_row, k + 5u) : 0.0,
+              k + 6u < p.K ? q4_xdna2_load_activation(b_row, k + 6u) : 0.0,
+              k + 7u < p.K ? q4_xdna2_load_activation(b_row, k + 7u) : 0.0);
+}
+
+float dot8_nibble(uint word, vec4 lo, vec4 hi) {
     const uvec4 shifts = uvec4(0u, 4u, 8u, 12u);
-    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-        const uint word = data_a[tile_row + i * 8u];
-        const uint k = k_base + i * 8u;
-        const vec4 lo = load_activation4(b_row, k);
-        const vec4 hi = load_activation4(b_row, k + 4u);
-        products = fma(vec4((uvec4(word) >> shifts) & 15u), lo, products);
-        products = fma(vec4((uvec4(word >> 16u) >> shifts) & 15u), hi, products);
-        activations += lo + hi;
-    }
-    return fma(dot(products, vec4(1.0)), scale, dot(activations, vec4(1.0)) * min_offset);
+    vec4 prod = vec4((uvec4(word) >> shifts) & 15u) * lo;
+    prod = fma(vec4((uvec4(word >> 16u) >> shifts) & 15u), hi, prod);
+    return (prod.x + prod.y) + (prod.z + prod.w);
 }
 
 void main() {
+    const uint tn = gl_WorkGroupID.x;
     const uint lane = gl_LocalInvocationID.x;
-    const uint row = gl_WorkGroupID.x * gl_WorkGroupSize.x + lane;
-    if (row >= p.N) {
+    const uint wy = gl_LocalInvocationID.y;
+    const uint in_n = lane & 7u;
+    const uint lk = lane >> 3u;
+
+    const uint mb_n0 = wy * 2u;
+    const uint mb_n1 = mb_n0 + 1u;
+    const uint local_n0 = mb_n0 * 8u + in_n;
+    const uint local_n1 = local_n0 + 8u;
+    const uint row0 = tn * 64u + local_n0;
+    const uint row1 = tn * 64u + local_n1;
+    if (tn * 64u + mb_n0 * 8u >= p.N) {
         return;
     }
-    const uint tn = row >> 6u;
-    const uint local_n = row & 63u;
-    const uint mb_n = local_n >> 3u;
-    const uint in_n = local_n & 7u;
-    const uint b_base = q4_xdna2_batch_offset(p.stride_b2, p.stride_b3);
 
-    float acc = 0.0;
+    const uint token = gl_WorkGroupID.y;
+    const uint b_base = q4_xdna2_batch_offset(p.stride_b2, p.stride_b3) + token * p.stride_b;
+    const uint d_base = q4_xdna2_batch_offset(p.stride_d2, p.stride_d3) + token * p.stride_d;
+    const bool fast_v4 = (activation_type == 0u) && (p.stride_b_k == 1u) && ((b_base & 3u) == 0u);
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    const uint row_tile_base = tn * p.kt * 640u;
 
     if (p.q4_k != 0u) {
-        // A GGUF Q4_K block spans four tiles sharing the same factors.
         for (uint tk = 0u; tk < p.kt; tk += 4u) {
-            const uint first_tile_word = (tn * p.kt + tk) * 640u;
-            const vec2 factors = unpackHalf2x16(data_a[first_tile_word + 512u + local_n]);
-            for (uint i = 0u; i < 4u; ++i) {
-                const uint tile_word = first_tile_word + i * 640u;
-                const uint tile_row = tile_word + mb_n * 64u + in_n;
-                const uint k_base = (tk + i) << 6u;
-                vec2 sc, mn;
-                q4_xdna2_k_group_params(tile_word, local_n, factors, sc, mn);
-                acc += dot_group(tile_row, b_base, k_base, sc.x, mn.x);
-                acc += dot_group(tile_row + 32u, b_base, k_base + 32u, sc.y, mn.y);
+            const uint first_tile = row_tile_base + tk * 640u;
+            const vec2 factors0 = unpackHalf2x16(data_a[first_tile + 512u + local_n0]);
+            const vec2 factors1 = unpackHalf2x16(data_a[first_tile + 512u + local_n1]);
+
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const uint tile_word = first_tile + i * 640u;
+                const uint k0 = ((tk + i) << 6u) + (lk << 3u);
+                const uint k1 = k0 + 32u;
+
+                vec4 x0_lo, x0_hi, x1_lo, x1_hi;
+                load_act8(b_base, k0, fast_v4, x0_lo, x0_hi);
+                load_act8(b_base, k1, fast_v4, x1_lo, x1_hi);
+                const vec4 s0_v = x0_lo + x0_hi;
+                const vec4 s1_v = x1_lo + x1_hi;
+                const float sx0 = (s0_v.x + s0_v.y) + (s0_v.z + s0_v.w);
+                const float sx1 = (s1_v.x + s1_v.y) + (s1_v.z + s1_v.w);
+
+                const uint w0_g0 = data_a[tile_word + mb_n0 * 64u + lane];
+                const uint w0_g1 = data_a[tile_word + mb_n0 * 64u + 32u + lane];
+                const uint w1_g0 = data_a[tile_word + mb_n1 * 64u + lane];
+                const uint w1_g1 = data_a[tile_word + mb_n1 * 64u + 32u + lane];
+
+                vec2 sc0, mn0, sc1, mn1;
+                q4_xdna2_k_group_params(tile_word, local_n0, factors0, sc0, mn0);
+                q4_xdna2_k_group_params(tile_word, local_n1, factors1, sc1, mn1);
+
+                acc0 = fma(dot8_nibble(w0_g0, x0_lo, x0_hi), sc0.x, fma(sx0, mn0.x, acc0));
+                acc0 = fma(dot8_nibble(w0_g1, x1_lo, x1_hi), sc0.y, fma(sx1, mn0.y, acc0));
+                acc1 = fma(dot8_nibble(w1_g0, x0_lo, x0_hi), sc1.x, fma(sx0, mn1.x, acc1));
+                acc1 = fma(dot8_nibble(w1_g1, x1_lo, x1_hi), sc1.y, fma(sx1, mn1.y, acc1));
             }
         }
     } else {
         for (uint tk = 0u; tk < p.kt; ++tk) {
-            const uint tile_word = (tn * p.kt + tk) * 640u;
-            const uint tile_row = tile_word + mb_n * 64u + in_n;
+            const uint tile_word = row_tile_base + tk * 640u;
             const uint k_base = tk << 6u;
-            const vec2 scales = unpackHalf2x16(data_a[tile_word + 512u + local_n]);
-            acc += dot_group(tile_row, b_base, k_base, scales.x, -8.0 * scales.x);
-            if (k_base + 32u < p.K) {
-                acc += dot_group(tile_row + 32u, b_base, k_base + 32u, scales.y, -8.0 * scales.y);
+            const uint k0 = k_base + (lk << 3u);
+            const uint k1 = k0 + 32u;
+
+            vec4 x0_lo, x0_hi, x1_lo, x1_hi;
+            if (k_base + 64u <= p.K) {
+                load_act8(b_base, k0, fast_v4, x0_lo, x0_hi);
+                load_act8(b_base, k1, fast_v4, x1_lo, x1_hi);
+            } else {
+                load_act8_checked(b_base, k0, x0_lo, x0_hi);
+                load_act8_checked(b_base, k1, x1_lo, x1_hi);
             }
+            const vec4 s0_v = x0_lo + x0_hi;
+            const vec4 s1_v = x1_lo + x1_hi;
+            const float sx0 = (s0_v.x + s0_v.y) + (s0_v.z + s0_v.w);
+            const float sx1 = (s1_v.x + s1_v.y) + (s1_v.z + s1_v.w);
+
+            const uint w0_g0 = data_a[tile_word + mb_n0 * 64u + lane];
+            const uint w0_g1 = data_a[tile_word + mb_n0 * 64u + 32u + lane];
+            const uint w1_g0 = data_a[tile_word + mb_n1 * 64u + lane];
+            const uint w1_g1 = data_a[tile_word + mb_n1 * 64u + 32u + lane];
+
+            const vec2 sc0 = unpackHalf2x16(data_a[tile_word + 512u + local_n0]);
+            const vec2 sc1 = unpackHalf2x16(data_a[tile_word + 512u + local_n1]);
+
+            acc0 = fma(dot8_nibble(w0_g0, x0_lo, x0_hi) - 8.0 * sx0, sc0.x, acc0);
+            acc0 = fma(dot8_nibble(w0_g1, x1_lo, x1_hi) - 8.0 * sx1, sc0.y, acc0);
+            acc1 = fma(dot8_nibble(w1_g0, x0_lo, x0_hi) - 8.0 * sx0, sc1.x, acc1);
+            acc1 = fma(dot8_nibble(w1_g1, x1_lo, x1_hi) - 8.0 * sx1, sc1.y, acc1);
         }
     }
 
-    data_d[q4_xdna2_batch_offset(p.stride_d2, p.stride_d3) + row] = acc;
+    acc0 += subgroupShuffleXor(acc0, 16u);
+    acc0 += subgroupShuffleXor(acc0, 8u);
+    acc1 += subgroupShuffleXor(acc1, 16u);
+    acc1 += subgroupShuffleXor(acc1, 8u);
+
+    if (lk == 0u) {
+        if (row0 < p.N) {
+            data_d[d_base + row0] = acc0;
+        }
+        if (row1 < p.N) {
+            data_d[d_base + row1] = acc1;
+        }
+    }
 }

@@ -1010,9 +1010,14 @@ void process_shaders() {
 
     string_to_spv("solve_tri_f32", "solve_tri.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("mul_mat_vec_q4_xdna2_f32_f32", "mul_mat_vec_q4_xdna2.comp", {});
+    string_to_spv("mul_mat_vec_q4v3_xdna2_f32_f32", "mul_mat_vec_q4v3_xdna2.comp", {});
     string_to_spv("mul_mat_vec_bfp16_xdna2_f32_f32", "mul_mat_vec_bfp16_xdna2.comp", {});
+    string_to_spv("mul_mat_bfp16_xdna2_f32_f32", "mul_mat_bfp16_xdna2.comp", {});
     string_to_spv("mul_mat_vec_q2_xdna2_f32_f32", "mul_mat_vec_q2_xdna2.comp", {});
     string_to_spv("mul_mat_q4_xdna2_f32_f32", "mul_mat_q4_xdna2.comp", {});
+    string_to_spv("mul_mat_q4v3_xdna2_f32_f32", "mul_mat_q4v3_xdna2.comp", {});
+    string_to_spv("pack_bfp16_xdna2", "pack_bfp16_xdna2.comp", {});
+    string_to_spv("check_finite_xdna2", "check_finite_xdna2.comp", {});
 
     for (auto transpose : {false, true}) {
         for (auto unroll : {false, true}) {

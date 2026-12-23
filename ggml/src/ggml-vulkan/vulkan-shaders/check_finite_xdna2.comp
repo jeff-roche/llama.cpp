@@ -1,0 +1,48 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer Out { uint data_c[]; };
+layout(binding = 1) buffer Status { uint status_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint mode; // 1 = sampled (matches Rust Watchdog::Sampled), 2 = full
+    uint status_word;
+} p;
+
+bool is_nonfinite(uint bits) {
+    return (bits & 0x7f800000u) == 0x7f800000u;
+}
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (p.mode == 1u) {
+        const uint n_tiles = (p.N + 63u) >> 6u;
+        const uint total = p.M * n_tiles;
+        if (idx >= total) {
+            return;
+        }
+        const uint row = idx / n_tiles;
+        const uint tn = idx % n_tiles;
+        const uint lane = ((row & 15u) == 0u) ? 0u : (row & 63u);
+        const uint col = min(tn * 64u + lane, p.N - 1u);
+        if (is_nonfinite(data_c[row * p.N + col])) {
+            atomicOr(status_data[p.status_word], 1u);
+        }
+    } else if (p.mode == 2u) {
+        const uint total = p.M * p.N;
+        const uint base = idx * 4u;
+        if (base >= total) {
+            return;
+        }
+        bool bad = false;
+        for (uint i = 0u; i < 4u && base + i < total; ++i) {
+            bad = bad || is_nonfinite(data_c[base + i]);
+        }
+        if (bad) {
+            atomicOr(status_data[p.status_word], 1u);
+        }
+    }
+}

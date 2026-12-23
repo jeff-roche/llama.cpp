@@ -1,0 +1,120 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(binding = 0) readonly buffer A { uint data_a[]; };
+layout(binding = 1) readonly buffer B { uint data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+
+#include "q4_xdna2_params.glsl"
+
+void load_x8(uint b_row, uint k, out vec4 lo, out vec4 hi) {
+    lo = vec4(q4_xdna2_load_activation(b_row, k + 0u), q4_xdna2_load_activation(b_row, k + 1u),
+              q4_xdna2_load_activation(b_row, k + 2u), q4_xdna2_load_activation(b_row, k + 3u));
+    hi = vec4(q4_xdna2_load_activation(b_row, k + 4u), q4_xdna2_load_activation(b_row, k + 5u),
+              q4_xdna2_load_activation(b_row, k + 6u), q4_xdna2_load_activation(b_row, k + 7u));
+}
+
+float extract_sc(uint sl, uint hi, uint g) {
+    return float(bitfieldExtract(sl, int(g * 4u), 4) | (bitfieldExtract(hi, int(g * 2u), 2) << 4u));
+}
+
+float extract_m(uint ml, uint hi, uint g) {
+    return float(bitfieldExtract(ml, int(g * 4u), 4) | (bitfieldExtract(hi, int(16u + g * 2u), 2) << 4u));
+}
+
+void main() {
+    const uint row_block = gl_WorkGroupID.x;
+    const uint tn = row_block >> 1u;
+    const uint half_n = row_block & 1u;
+    const uint token_base = gl_WorkGroupID.y * 4u;
+    if (token_base >= p.M) {
+        return;
+    }
+
+    const uint lane = gl_LocalInvocationID.x;
+    const uint wave = gl_LocalInvocationID.y;
+    const uint in_n = lane & 7u;
+    const uint mb_k_sub = lane >> 3u;
+    const uint mb_n = half_n * 4u + wave;
+    const uint local_n = mb_n * 8u + in_n;
+    const uint row = tn * 64u + local_n;
+
+    const uint b_batch = q4_xdna2_batch_offset(p.stride_b2, p.stride_b3);
+    const uint d_batch = q4_xdna2_batch_offset(p.stride_d2, p.stride_d3);
+    const uint n_sb = p.K >> 8u;
+    const uint row_sb_base = tn * n_sb;
+    const uint m_valid = min(4u, p.M - token_base);
+
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    for (uint sb = 0u; sb < n_sb; ++sb) {
+        const uint sb_base = (row_sb_base + sb) * 2304u;
+        const vec2 f = unpackHalf2x16(data_a[sb_base + local_n]);
+        const uint sl = data_a[sb_base + 64u + local_n];
+        const uint ml = data_a[sb_base + 128u + local_n];
+        const uint hi = data_a[sb_base + 192u + local_n];
+
+        float d_acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float m_acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+            const uint q_base = sb_base + 256u + q * 512u;
+            const uint k0 = sb * 256u + q * 64u + mb_k_sub * 8u;
+            const uint k1 = k0 + 32u;
+
+            const uint qw0 = data_a[q_base + mb_n * 64u + lane];
+            const uint qw1 = data_a[q_base + mb_n * 64u + 32u + lane];
+
+            const vec4 q0a = vec4((uvec4(qw0) >> uvec4(0u, 4u, 8u, 12u)) & 0xFu);
+            const vec4 q0b = vec4((uvec4(qw0) >> uvec4(16u, 20u, 24u, 28u)) & 0xFu);
+            const vec4 q1a = vec4((uvec4(qw1) >> uvec4(0u, 4u, 8u, 12u)) & 0xFu);
+            const vec4 q1b = vec4((uvec4(qw1) >> uvec4(16u, 20u, 24u, 28u)) & 0xFu);
+
+            const uint g0 = q * 2u;
+            const uint g1 = g0 + 1u;
+            const float sc0 = extract_sc(sl, hi, g0);
+            const float sc1 = extract_sc(sl, hi, g1);
+            const float m0 = extract_m(ml, hi, g0);
+            const float m1 = extract_m(ml, hi, g1);
+
+            [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                if (t < m_valid) {
+                    const uint b_row = b_batch + (token_base + t) * p.stride_b;
+                    vec4 x0a, x0b, x1a, x1b;
+                    load_x8(b_row, k0, x0a, x0b);
+                    load_x8(b_row, k1, x1a, x1b);
+
+                    const vec4 s0 = x0a + x0b;
+                    const float sum_x0 = (s0.x + s0.y) + (s0.z + s0.w);
+                    const vec4 s1 = x1a + x1b;
+                    const float sum_x1 = (s1.x + s1.y) + (s1.z + s1.w);
+
+                    d_acc[t] = fma(sc0, dot(q0a, x0a) + dot(q0b, x0b), d_acc[t]);
+                    d_acc[t] = fma(sc1, dot(q1a, x1a) + dot(q1b, x1b), d_acc[t]);
+                    m_acc[t] = fma(m0, sum_x0, m_acc[t]);
+                    m_acc[t] = fma(m1, sum_x1, m_acc[t]);
+                }
+            }
+        }
+
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            acc[t] = fma(f.x, d_acc[t], fma(-f.y, m_acc[t], acc[t]));
+        }
+    }
+
+    [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+        acc[t] += subgroupShuffleXor(acc[t], 8u);
+        acc[t] += subgroupShuffleXor(acc[t], 16u);
+    }
+
+    if (lane < 8u && row < p.N) {
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            if (t < m_valid) {
+                data_d[d_batch + (token_base + t) * p.stride_d + row] = acc[t];
+            }
+        }
+    }
+}

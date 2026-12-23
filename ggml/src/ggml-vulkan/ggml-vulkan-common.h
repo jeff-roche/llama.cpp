@@ -55,6 +55,9 @@ void * ggml_vk_xdna_proc(const char * name);
 #endif
 vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::MemoryPropertyFlags req_flags, vk::MemoryPropertyFlags fallback_flags = vk::MemoryPropertyFlags(0));
 vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size, bool xdna_backing = false, bool export_dmabuf = true);
+#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+vk_buffer ggml_vk_import_xdna_dmabuf(vk_device& device, int fd, size_t size);
+#endif
 void ggml_vk_destroy_buffer(vk_buffer& buf);
 void * ggml_vk_host_malloc(size_t size);
 void ggml_vk_host_free(void * ptr);

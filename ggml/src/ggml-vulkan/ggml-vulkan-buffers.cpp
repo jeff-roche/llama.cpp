@@ -75,8 +75,15 @@ static void ggml_vk_allocate_xdna_backing(vk_device & device, vk_buffer & buf, v
     try {
         const auto handle_type = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
         requirements.memoryTypeBits &= device->device.getMemoryFdPropertiesKHR(handle_type, fd).memoryTypeBits;
-        const auto indices = ggml_vk_find_memory_properties(&properties, &requirements,
+        auto indices = ggml_vk_find_memory_properties(&properties, &requirements,
+            vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        const auto fallback_indices = ggml_vk_find_memory_properties(&properties, &requirements,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        for (uint32_t idx : fallback_indices) {
+            if (std::find(indices.begin(), indices.end(), idx) == indices.end()) {
+                indices.push_back(idx);
+            }
+        }
         for (uint32_t index : indices) {
             // Import transfers ownership of the duplicate to Vulkan.
             const int imported_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
@@ -101,6 +108,63 @@ static void ggml_vk_allocate_xdna_backing(vk_device & device, vk_buffer & buf, v
     }
     munmap(mapping, requirements.size);
     close(fd);
+}
+
+vk_buffer ggml_vk_import_xdna_dmabuf(vk_device& device, int fd, size_t size) {
+    if (fd < 0 || size == 0 || !device->external_memory_dmabuf) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return nullptr;
+    }
+    vk_buffer buf = std::make_shared<vk_buffer_struct>();
+    vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eStorageBuffer |
+        vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
+    const auto handle_type = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+    vk::ExternalMemoryBufferCreateInfo ext_info{handle_type};
+    vk::BufferCreateInfo create_info{
+        vk::BufferCreateFlags(), size, usage_flags, vk::SharingMode::eExclusive, 0, nullptr, &ext_info
+    };
+    buf->buffer = device->device.createBuffer(create_info);
+    auto requirements = device->device.getBufferMemoryRequirements(buf->buffer);
+    vk::MemoryDedicatedAllocateInfo dedicated{nullptr, buf->buffer};
+    const auto properties = device->physical_device.getMemoryProperties();
+    try {
+        const auto fd_props = device->device.getMemoryFdPropertiesKHR(handle_type, fd);
+        requirements.memoryTypeBits &= fd_props.memoryTypeBits;
+        auto indices = ggml_vk_find_memory_properties(&properties, &requirements,
+            vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        const auto fallback_indices = ggml_vk_find_memory_properties(&properties, &requirements,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        for (uint32_t idx : fallback_indices) {
+            if (std::find(indices.begin(), indices.end(), idx) == indices.end()) {
+                indices.push_back(idx);
+            }
+        }
+        for (uint32_t index : indices) {
+            const int imported_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            if (imported_fd < 0) {
+                break;
+            }
+            vk::ImportMemoryFdInfoKHR import_info{handle_type, imported_fd, &dedicated};
+            try {
+                buf->device_memory = device->device.allocateMemory({requirements.size, index, &import_info});
+                buf->memory_property_flags = properties.memoryTypes[index].propertyFlags;
+                buf->device = device;
+                buf->size = size;
+                buf->dmabuf_fd = fd;
+                buf->dmabuf_exportable = true;
+                device->device.bindBufferMemory(buf->buffer, buf->device_memory, 0);
+                return buf;
+            } catch (const vk::SystemError &) {
+                close(imported_fd);
+            }
+        }
+    } catch (const vk::SystemError &) {
+    }
+    device->device.destroyBuffer(buf->buffer);
+    close(fd);
+    return nullptr;
 }
 #endif
 

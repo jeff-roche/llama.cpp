@@ -1,0 +1,133 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint INPUT_TYPE = 0u; // 0 = F32, 1 = F16
+
+layout(binding = 0) readonly buffer Src { uint src_data[]; };
+layout(binding = 1) buffer Dst { uint dst_data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint K;
+    uint blocks;
+    uint token_tiles;
+    uint row_sliced;
+    uint group_stride_words;
+    uint plane_stride_words;
+    uint status_word;
+    uint src_row_stride;
+} p;
+
+void load_8_bits(uint row, uint k0, out uint b[8]) {
+    if (INPUT_TYPE == 0u) {
+        const uint base = row * p.src_row_stride + k0;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            b[i] = src_data[base + i];
+        }
+    } else {
+        const uint base_elem = row * p.src_row_stride + k0;
+        const uint base_word = base_elem >> 1u;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            const vec2 pair = unpackHalf2x16(src_data[base_word + i]);
+            b[i * 2u] = floatBitsToUint(pair.x);
+            b[i * 2u + 1u] = floatBitsToUint(pair.y);
+        }
+    }
+}
+
+bool pack_bfp16_8(uint b[8], out uint e_out, out uint m_lo, out uint m_hi) {
+    uint max_bits = 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        max_bits = max(max_bits, b[i] & 0x7fffffffu);
+    }
+    const uint exponent = max(max_bits >> 23u, 1u);
+    if (exponent == 255u) {
+        e_out = 0u;
+        m_lo = 0u;
+        m_hi = 0u;
+        return false;
+    }
+    e_out = exponent;
+    m_lo = 0u;
+    m_hi = 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const uint bits = b[i];
+        const uint exp = (bits >> 23u) & 255u;
+        const uint sig = (bits & 0x007fffffu) | ((exp != 0u ? 1u : 0u) << 23u);
+        const uint shift = 17u + exponent - max(exp, 1u);
+        uint rounded = 0u;
+        if (shift <= 24u) {
+            const uint trunc = sig >> shift;
+            rounded = (sig + ((1u << (shift - 1u)) - 1u) + (trunc & 1u)) >> shift;
+        }
+        const int signed_m = ((bits >> 31u) == 0u) ? int(min(rounded, 127u)) : -int(rounded);
+        const uint byte_m = uint(signed_m) & 0xffu;
+        if (i < 4u) {
+            m_lo |= byte_m << (i * 8u);
+        } else {
+            m_hi |= byte_m << ((i - 4u) * 8u);
+        }
+    }
+    return true;
+}
+
+void main() {
+    const uint k_block = gl_GlobalInvocationID.x;
+    const uint n_k_blocks = p.K >> 3u;
+    if (k_block >= n_k_blocks) {
+        return;
+    }
+    const uint row_quad = gl_WorkGroupID.y; // 0..15 (4 rows per quad within 64-row tile)
+    const uint tile_idx = gl_WorkGroupID.z; // 0..blocks-1
+    if (tile_idx >= p.blocks) {
+        return;
+    }
+
+    const uint src_row0 = tile_idx * 64u + row_quad * 4u;
+    const uint src_k = k_block * 8u;
+
+    uint e[4], ml[4], mh[4];
+    bool ok = true;
+    [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+        uint b[8];
+        load_8_bits(src_row0 + q, src_k, b);
+        ok = pack_bfp16_8(b, e[q], ml[q], mh[q]) && ok;
+    }
+    if (!ok) {
+        atomicOr(dst_data[p.status_word], 1u);
+        return;
+    }
+
+    const uint group_idx = tile_idx / p.token_tiles;
+    const uint t = tile_idx % p.token_tiles;
+    const uint tiles_in_group = min(p.token_tiles, p.blocks - group_idx * p.token_tiles);
+    const uint tk = k_block >> 3u;
+    const uint kb = k_block & 7u;
+    const uint q_in_8 = row_quad & 1u;
+
+    uint dst_word;
+    if (p.row_sliced != 0u) {
+        const uint r = row_quad >> 2u;
+        const uint mb_in_slice = (row_quad >> 1u) & 1u;
+        const uint group_base = group_idx * p.group_stride_words + 288u;
+        const uint plane_base = group_base + r * p.plane_stride_words;
+        const uint k_chunk = plane_base + tk * (tiles_in_group * 288u);
+        dst_word = k_chunk + t * 288u + mb_in_slice * 144u + kb * 18u + q_in_8 * 9u;
+    } else {
+        const uint group_base = group_idx * p.group_stride_words + 1152u;
+        const uint k_chunk = group_base + tk * (tiles_in_group * 1152u);
+        const uint mb_global = t * 8u + (row_quad >> 1u);
+        dst_word = k_chunk + mb_global * 144u + kb * 18u + q_in_8 * 9u;
+    }
+
+    dst_data[dst_word + 0u] = e[0] | (ml[0] << 8u);
+    dst_data[dst_word + 1u] = (ml[0] >> 24u) | (mh[0] << 8u);
+    dst_data[dst_word + 2u] = (mh[0] >> 24u) | (e[1] << 8u) | (ml[1] << 16u);
+    dst_data[dst_word + 3u] = (ml[1] >> 16u) | (mh[1] << 16u);
+    dst_data[dst_word + 4u] = (mh[1] >> 16u) | (e[2] << 16u) | (ml[2] << 24u);
+    dst_data[dst_word + 5u] = (ml[2] >> 8u) | (mh[2] << 24u);
+    dst_data[dst_word + 6u] = (mh[2] >> 8u) | (e[3] << 24u);
+    dst_data[dst_word + 7u] = ml[3];
+    dst_data[dst_word + 8u] = mh[3];
+}

@@ -854,9 +854,14 @@ struct vk_device_struct {
     bool xdna_repack_enabled {};
     PFN_vkGetMemoryFdKHR pfn_vkGetMemoryFdKHR = nullptr;
     std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q4_xdna2;
+    std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q4v3_xdna2;
     std::array<vk_pipeline, 3> pipeline_mul_mat_vec_bfp16_xdna2;
+    std::array<vk_pipeline, 3> pipeline_mul_mat_bfp16_xdna2;
     std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q2_xdna2;
     std::array<vk_pipeline, 3> pipeline_mul_mat_q4_xdna2;
+    std::array<vk_pipeline, 3> pipeline_mul_mat_q4v3_xdna2;
+    std::array<vk_pipeline, 2> pipeline_pack_bfp16_xdna2;
+    vk_pipeline pipeline_check_finite_xdna2;
     bool fp16;
     bool bf16;
     bool pipeline_robustness;
@@ -1592,6 +1597,8 @@ struct ggml_backend_vk_context {
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
+    vk_buffer xdna_pack_scratch, xdna_watchdog_status;
+    uint64_t xdna_pack_scratch_id = 0;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     bool almost_ready_fence_pending {};
