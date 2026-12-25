@@ -1020,6 +1020,7 @@ void process_shaders() {
     string_to_spv("mul_mat_mxfp4_xdna2_f32_f32", "mul_mat_mxfp4_xdna2.comp", {});
     string_to_spv("pack_bfp16_xdna2", "pack_bfp16_xdna2.comp", {});
     string_to_spv("check_finite_xdna2", "check_finite_xdna2.comp", {});
+    string_to_spv("copy_check_finite_xdna2", "copy_check_finite_xdna2.comp", {});
 
     for (auto transpose : {false, true}) {
         for (auto unroll : {false, true}) {
