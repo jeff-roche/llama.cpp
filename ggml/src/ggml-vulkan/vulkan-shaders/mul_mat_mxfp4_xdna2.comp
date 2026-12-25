@@ -1,0 +1,133 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(binding = 0) readonly buffer A { uint data_a[]; };
+layout(binding = 1) readonly buffer B { uint data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+
+#include "q4_xdna2_params.glsl"
+
+const float kvalues_mxfp4_const[16] = float[16](
+    0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+    0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0
+);
+
+shared float kvalues_lut[16];
+
+void load_x8(uint b_row, uint k, out vec4 lo, out vec4 hi) {
+    lo = vec4(q4_xdna2_load_activation(b_row, k + 0u), q4_xdna2_load_activation(b_row, k + 1u),
+              q4_xdna2_load_activation(b_row, k + 2u), q4_xdna2_load_activation(b_row, k + 3u));
+    hi = vec4(q4_xdna2_load_activation(b_row, k + 4u), q4_xdna2_load_activation(b_row, k + 5u),
+              q4_xdna2_load_activation(b_row, k + 6u), q4_xdna2_load_activation(b_row, k + 7u));
+}
+
+float e8m0_half(uint e) {
+    const uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
+    return uintBitsToFloat(bits);
+}
+
+float load_scale(uint sb_base, uint g, uint local_n) {
+    const uint word = data_a[sb_base + g * 16u + (local_n >> 2u)];
+    return e8m0_half(bitfieldExtract(word, int((local_n & 3u) * 8u), 8));
+}
+
+void main() {
+    if (gl_LocalInvocationIndex < 16u) {
+        kvalues_lut[gl_LocalInvocationIndex] = kvalues_mxfp4_const[gl_LocalInvocationIndex];
+    }
+    barrier();
+
+    const uint row_block = gl_WorkGroupID.x;
+    const uint tn = row_block >> 1u;
+    const uint half_n = row_block & 1u;
+    const uint token_base = gl_WorkGroupID.y * 4u;
+    if (token_base >= p.M) {
+        return;
+    }
+
+    const uint lane = gl_LocalInvocationID.x;
+    const uint wave = gl_LocalInvocationID.y;
+    const uint in_n = lane & 7u;
+    const uint mb_k_sub = lane >> 3u;
+    const uint mb_n = half_n * 4u + wave;
+    const uint local_n = mb_n * 8u + in_n;
+    const uint row = tn * 64u + local_n;
+
+    const uint b_batch = q4_xdna2_batch_offset(p.stride_b2, p.stride_b3);
+    const uint d_batch = q4_xdna2_batch_offset(p.stride_d2, p.stride_d3);
+    const uint n_sb = p.K >> 8u;
+    const uint row_sb_base = tn * n_sb;
+    const uint m_valid = min(4u, p.M - token_base);
+
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    for (uint sb = 0u; sb < n_sb; ++sb) {
+        const uint sb_base = (row_sb_base + sb) * 2176u;
+
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+            const uint q_base = sb_base + 128u + q * 512u;
+            const uint k0 = sb * 256u + q * 64u + mb_k_sub * 8u;
+            const uint k1 = k0 + 32u;
+
+            const uint qw0 = data_a[q_base + mb_n * 64u + lane];
+            const uint qw1 = data_a[q_base + mb_n * 64u + 32u + lane];
+
+            const uint g0 = q * 2u;
+            const uint g1 = g0 + 1u;
+            const float d0 = load_scale(sb_base, g0, local_n);
+            const float d1 = load_scale(sb_base, g1, local_n);
+
+            const vec4 q0a = vec4(
+                kvalues_lut[qw0 & 0xFu],
+                kvalues_lut[(qw0 >> 4u) & 0xFu],
+                kvalues_lut[(qw0 >> 8u) & 0xFu],
+                kvalues_lut[(qw0 >> 12u) & 0xFu]
+            ) * d0;
+            const vec4 q0b = vec4(
+                kvalues_lut[(qw0 >> 16u) & 0xFu],
+                kvalues_lut[(qw0 >> 20u) & 0xFu],
+                kvalues_lut[(qw0 >> 24u) & 0xFu],
+                kvalues_lut[qw0 >> 28u]
+            ) * d0;
+            const vec4 q1a = vec4(
+                kvalues_lut[qw1 & 0xFu],
+                kvalues_lut[(qw1 >> 4u) & 0xFu],
+                kvalues_lut[(qw1 >> 8u) & 0xFu],
+                kvalues_lut[(qw1 >> 12u) & 0xFu]
+            ) * d1;
+            const vec4 q1b = vec4(
+                kvalues_lut[(qw1 >> 16u) & 0xFu],
+                kvalues_lut[(qw1 >> 20u) & 0xFu],
+                kvalues_lut[(qw1 >> 24u) & 0xFu],
+                kvalues_lut[qw1 >> 28u]
+            ) * d1;
+
+            [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                if (t < m_valid) {
+                    const uint b_row = b_batch + (token_base + t) * p.stride_b;
+                    vec4 x0a, x0b, x1a, x1b;
+                    load_x8(b_row, k0, x0a, x0b);
+                    load_x8(b_row, k1, x1a, x1b);
+
+                    acc[t] += dot(q0a, x0a) + dot(q0b, x0b) + dot(q1a, x1a) + dot(q1b, x1b);
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+        acc[t] += subgroupShuffleXor(acc[t], 8u);
+        acc[t] += subgroupShuffleXor(acc[t], 16u);
+    }
+
+    if (lane < 8u && row < p.N) {
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            if (t < m_valid) {
+                data_d[d_batch + (token_base + t) * p.stride_d + row] = acc[t];
+            }
+        }
+    }
+}

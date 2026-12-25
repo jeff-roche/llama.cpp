@@ -855,11 +855,13 @@ struct vk_device_struct {
     PFN_vkGetMemoryFdKHR pfn_vkGetMemoryFdKHR = nullptr;
     std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q4_xdna2;
     std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q4v3_xdna2;
+    std::array<vk_pipeline, 3> pipeline_mul_mat_vec_mxfp4_xdna2;
     std::array<vk_pipeline, 3> pipeline_mul_mat_vec_bfp16_xdna2;
     std::array<vk_pipeline, 3> pipeline_mul_mat_bfp16_xdna2;
     std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q2_xdna2;
     std::array<vk_pipeline, 3> pipeline_mul_mat_q4_xdna2;
     std::array<vk_pipeline, 3> pipeline_mul_mat_q4v3_xdna2;
+    std::array<vk_pipeline, 3> pipeline_mul_mat_mxfp4_xdna2;
     std::array<vk_pipeline, 2> pipeline_pack_bfp16_xdna2;
     vk_pipeline pipeline_check_finite_xdna2;
     bool fp16;
