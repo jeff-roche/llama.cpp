@@ -3,7 +3,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly buffer A { uint data_a[]; };
 layout(binding = 1) readonly buffer B { uint data_b[]; };
 layout(binding = 2) writeonly buffer D { float data_d[]; };
@@ -28,19 +28,19 @@ float bfp16_block_dot(uint word, uint shift, bool shift_32, vec4 x0, vec4 x1) {
 }
 
 void main() {
-    // 4 Wave32s per workgroup compute 32 output rows (two 16-row strips).
-    // Inside each Wave32: lane & 3 selects 4 consecutive rows (2 rows/thread = 8 rows/wave),
-    // lane >> 2 selects all 8 K-blocks (kb = 0..7) in parallel for coalesced 144-byte reads.
+    // 1 Wave32 per workgroup computes 8 output rows (half of a 16-row strip) so every
+    // N % 256 == 0 width launches an exact multiple of 32 workgroups (zero tail waves).
+    // Inside the Wave32: lane & 3 selects 4 consecutive rows (2 rows/thread = 8 rows/wave),
+    // lane >> 2 selects all 8 K-blocks (kb = 0..7) in parallel for coalesced reads.
     const uint wg_x = gl_WorkGroupID.x;
     const uint token = gl_WorkGroupID.y;
     const uint lane = gl_LocalInvocationID.x;
-    const uint wave = gl_LocalInvocationID.y;
 
-    const uint tn = wg_x >> 1u;
-    const uint strip = ((wg_x & 1u) << 1u) | (wave >> 1u);
+    const uint tn = wg_x >> 3u;
+    const uint strip = (wg_x >> 1u) & 3u;
     const uint r_in_4 = lane & 3u;
     const uint kb = lane >> 2u;
-    const uint r0 = ((wave & 1u) << 3u) | r_in_4;
+    const uint r0 = ((wg_x & 1u) << 3u) | r_in_4;
     const uint n0 = (tn << 6u) + (strip << 4u) + r0;
     const uint n1 = n0 + 4u;
     if (n0 >= p.N) {
